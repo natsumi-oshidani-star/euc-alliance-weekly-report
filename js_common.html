@@ -1,0 +1,568 @@
+// ============================================================================
+// ファイル: js_common.html（入力ページとマイ週報ページの両方で使う JavaScript）
+// ============================================================================
+// 2つのページ（入力／マイ週報）で共通して使う部品だけを置いています。ここに書くと両方のページに読み込まれます。
+// 片方のページでしか使わないものは js_input.html / js_myreport.html に書いてください（読み込みを軽くするため）。
+// 中身は純粋な JavaScript です（<script> タグは書かない。page_*.html が <script> で包んで読み込みます）。
+//
+// 【読み込まれ方】
+//   page_input.html と page_myreport.html の末尾で、include("js_common")（HTMLテンプレートの取り込み）で最初に読み込まれる。
+//   続けて、ページ専用の js_input / js_myreport が読み込まれる（このファイルの関数・変数をそのまま使える）。
+//
+// 【目次】 …「■SECTION 番号」で検索すると、その場所に飛べます
+//   1. 共通の状態（変数） … 両ページで共有する変数
+//   2. 日付・文字列の道具 … 環境判定・HTMLエスケープ・週の計算・日本の祝日（jpHolidayName_）
+//   3. ポップアップ・お知らせ表示 … モーダル(openAlert)・下に出る通知(showCopyToast)
+//   4. 画面の表示切り替え・バッジ … ナビの強調、SAL件数のバッジ
+//   5. アクションプランの表示 … 重点施策の表示
+//   6. SAL終了理由の入力欄 … 「その他」を選んだら詳細欄を出す
+//   7. 使い方・相談（ヘルプ／Slack問い合わせ） … 右下の「使い方・相談」
+//   8. 起動時の登録 … キーボードなどのイベント登録
+//
+// 【このファイルが呼ぶサーバー関数（google.script.run。実体は server_main.gs）】
+//   sendWeeklyAppHelpRequest
+//
+// 【やりたいこと → 触る場所】
+//   ポップアップ（エラー表示・確認）の見た目や文言 …… SECTION 3「ポップアップ・お知らせ表示」
+//   「使い方・相談」フォームの動き（Slack送信） …… SECTION 7「使い方・相談（ヘルプ／Slack問い合わせ）」
+//   日付（月曜始まりの週）の計算 ………………………… SECTION 2「日付・文字列の道具」
+//
+// 【関連ファイル】
+//   page_input.html / page_myreport.html … 画面の枠（HTML）
+//   css_common.html … 見た目（CSS）
+//   server_main.gs … 呼び出すサーバー関数の実体
+// ======================== ここからコード ========================
+
+// ==========================================================================
+// ■SECTION 1. 共通の状態（変数）
+//   ページを開いている間だけ覚えておく値です（ログイン中の名前、選択中の週、読み込み済みのマイ週報など）。
+// ==========================================================================
+
+let currentUserName = "";
+
+let historyLoaded = false;
+
+let myReportUser = {};
+
+let myReportSummary = {taido:0, sal:0, mtg:0, study:0, future:0, salRate:0};
+
+let myReportPeriod = {};
+
+let copyToastTimer = null;
+
+let myActionPlan = {};
+
+let weeklyEntryOptions = [];
+
+let selectedReportWeekKey = "";
+
+let selectedActivityDate = '';
+
+// ==========================================================================
+// ■SECTION 2. 日付・文字列の道具
+//   isAppsScriptRuntime は「本番(Apps Script)か、プレビューか」の判定。escapeHtml は画面に文字を出すときの必須の安全対策です。
+// ==========================================================================
+
+function formatJapaneseMonthDay_(date) {
+    return (date.getMonth() + 1) + '月' + date.getDate() + '日';
+  }
+
+function addCalendarDays_(date, days) {
+    const result = new Date(date.getFullYear(), date.getMonth(), date.getDate());
+    result.setDate(result.getDate() + days);
+    return result;
+  }
+
+function mondayOf_(date) {
+    const result = new Date(date.getFullYear(), date.getMonth(), date.getDate());
+    result.setDate(result.getDate() - ((result.getDay() + 6) % 7));
+    return result;
+  }
+
+function utcDateNumber_(date) {
+    return Date.UTC(date.getFullYear(), date.getMonth(), date.getDate());
+  }
+
+function sfImportRelativeWeekLabel_(importDate, today) {
+    const weekDiff = Math.round((utcDateNumber_(mondayOf_(importDate)) - utcDateNumber_(mondayOf_(today))) / (7 * 24 * 60 * 60 * 1000));
+    if (weekDiff === 0) return '今週';
+    if (weekDiff === 1) return '来週';
+    if (weekDiff === 2) return '再来週';
+    return weekDiff > 0 ? weekDiff + '週間後' : '今週';
+  }
+
+// 2026-11-10：SF活歴の一括インポートは月に1回（毎月第1火曜日。管理者アプリの isSfExportDay_ と同じ）
+function firstTuesdayOf_(year, month) {
+    const date = new Date(year, month, 1);
+    while (date.getDay() !== 2) date.setDate(date.getDate() + 1);
+    return date;
+  }
+
+function renderSfImportScheduleFaq() {
+    const answer = document.getElementById('sfImportScheduleFaq');
+    if (!answer) return;
+    const today = new Date();
+    const todayOnly = new Date(today.getFullYear(), today.getMonth(), today.getDate());
+    let nextImportDate = firstTuesdayOf_(todayOnly.getFullYear(), todayOnly.getMonth());
+    if (nextImportDate.getTime() < todayOnly.getTime()) nextImportDate = firstTuesdayOf_(todayOnly.getFullYear(), todayOnly.getMonth() + 1);
+    const relativeWeek = sfImportRelativeWeekLabel_(nextImportDate, todayOnly);
+    answer.textContent = '月に1回（毎月第1火曜日）、一括インポートしています。次回：' + formatJapaneseMonthDay_(nextImportDate) + '（' + relativeWeek + '）です。対象は、その週の月曜より前に保存した活動です（前月末の週で間に合わなかった分は、翌月に入ります）。';
+  }
+
+// ---- 日本の祝日（2026-11-06。祝日法のルールで計算する。外のカレンダーは読まない） ----
+// 決まった日付の祝日・ハッピーマンデー・春分/秋分の日（計算式。2099年まで）・振替休日・国民の休日。
+// 祝日の法律が変わったとき（新しい祝日など）は、ここを直す。返す値は { 'yyyy-MM-dd': '祝日名' }
+var JP_HOLIDAY_CACHE_ = {};
+function jpHolidaysOfYear_(year) {
+  if (JP_HOLIDAY_CACHE_[year]) return JP_HOLIDAY_CACHE_[year];
+  var map = {};
+  var key = function(m, d) { return year + '-' + ('0' + m).slice(-2) + '-' + ('0' + d).slice(-2); };
+  var nthMonday = function(m, n) {
+    var first = new Date(year, m - 1, 1).getDay();
+    return 1 + ((8 - first) % 7) + (n - 1) * 7;
+  };
+  var add = function(m, d, name) { map[key(m, d)] = name; };
+  add(1, 1, '元日');
+  add(1, nthMonday(1, 2), '成人の日');
+  add(2, 11, '建国記念の日');
+  add(2, 23, '天皇誕生日');
+  add(3, Math.floor(20.8431 + 0.242194 * (year - 1980) - Math.floor((year - 1980) / 4)), '春分の日');
+  add(4, 29, '昭和の日');
+  add(5, 3, '憲法記念日');
+  add(5, 4, 'みどりの日');
+  add(5, 5, 'こどもの日');
+  add(7, nthMonday(7, 3), '海の日');
+  add(8, 11, '山の日');
+  add(9, nthMonday(9, 3), '敬老の日');
+  add(9, Math.floor(23.2488 + 0.242194 * (year - 1980) - Math.floor((year - 1980) / 4)), '秋分の日');
+  add(10, nthMonday(10, 2), 'スポーツの日');
+  add(11, 3, '文化の日');
+  add(11, 23, '勤労感謝の日');
+  var toKey = function(date) { return date.getFullYear() + '-' + ('0' + (date.getMonth() + 1)).slice(-2) + '-' + ('0' + date.getDate()).slice(-2); };
+  // 国民の休日：前後の日が祝日に挟まれた平日（9月の敬老の日と秋分の日の間など）
+  Object.keys(map).forEach(function(k) {
+    var p = k.split('-').map(Number);
+    var next = new Date(p[0], p[1] - 1, p[2] + 2);
+    var middle = new Date(p[0], p[1] - 1, p[2] + 1);
+    if (map[toKey(next)] && !map[toKey(middle)] && middle.getDay() !== 0) map[toKey(middle)] = '国民の休日';
+  });
+  // 振替休日：祝日が日曜なら、その後の最初の祝日でない日
+  Object.keys(map).sort().forEach(function(k) {
+    var p = k.split('-').map(Number);
+    var date = new Date(p[0], p[1] - 1, p[2]);
+    if (date.getDay() !== 0) return;
+    var sub = new Date(p[0], p[1] - 1, p[2] + 1);
+    while (map[toKey(sub)]) sub.setDate(sub.getDate() + 1);
+    if (sub.getFullYear() === year) map[toKey(sub)] = '振替休日';
+  });
+  JP_HOLIDAY_CACHE_[year] = map;
+  return map;
+}
+// dateKey（yyyy-MM-dd）が祝日なら祝日名、そうでなければ空
+function jpHolidayName_(dateKey) {
+  var year = Number(String(dateKey || '').slice(0, 4));
+  if (!year) return '';
+  return jpHolidaysOfYear_(year)[String(dateKey).slice(0, 10)] || '';
+}
+
+// 起動の段階を進める（page_*.html 冒頭の「起動の見える化」が、止まっている段階を画面に表示する）
+function markAppStage(stage) { window.__appStage = stage; }
+
+function isAppsScriptRuntime() {
+    return typeof google !== 'undefined' && google.script && google.script.run;
+  }
+
+function escapeHtml(value) {
+    const div = document.createElement('div');
+    div.textContent = value == null ? "" : String(value);
+    return div.innerHTML;
+  }
+
+function errorMessage(error) {
+    return error && error.message ? error.message : String(error || '不明なエラー');
+  }
+
+function getRelativeMonday(offsetWeeks) {
+    const now = new Date();
+    const monday = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+    const day = monday.getDay();
+    monday.setDate(monday.getDate() - (day === 0 ? 6 : day - 1) + (offsetWeeks * 7));
+    monday.setHours(0, 0, 0, 0);
+    return monday;
+  }
+
+function historyWeekKey(date) {
+    return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`;
+  }
+
+// ==========================================================================
+// ■SECTION 3. ポップアップ・お知らせ表示
+//   入力漏れなどのメッセージ(openAlert)、数秒で消える通知(showCopyToast)。
+// ==========================================================================
+
+function showCopyToast(message) {
+    const toast = document.getElementById('copyToast');
+    if (!toast) return;
+    toast.textContent = '✓ ' + String(message || 'コピーしました');
+    toast.classList.remove('show');
+    void toast.offsetWidth;
+    toast.classList.add('show');
+    if (copyToastTimer) clearTimeout(copyToastTimer);
+    copyToastTimer = setTimeout(() => toast.classList.remove('show'), 4000);
+  }
+
+function closeModal() {
+    document.getElementById('overlay').style.display = 'none';
+    // 確認ダイアログ(openConfirmModal)でタイトルを変えていた場合は、既定の文言に戻す
+    const modalTitle = document.getElementById('modalTitle');
+    if (modalTitle) modalTitle.textContent = '入力漏れがあります';
+  }
+
+function openAlert(msg) { 
+    document.getElementById('modalMsg').innerHTML = msg;
+    document.getElementById('overlay').style.display = 'flex'; 
+  }
+
+// ==========================================================================
+// ■SECTION 4. 画面の表示切り替え・バッジ
+//   setAppView：どの画面を表示するか。updatePendingSalBadge：ナビの「マイ週報」の件数バッジ。
+// ==========================================================================
+
+function updatePendingSalBadge(count) {
+  const badge = document.getElementById('historyPendingBadge');
+  const num = Number(count) || 0;
+  if (badge) {
+    badge.textContent = num;
+    badge.hidden = num === 0;
+  }
+}
+
+function setAppView(viewName) {
+    const isFormView = viewName === 'input' || viewName === 'ai';
+    const mainForm = document.getElementById('mainFormContainer');
+    const successView = document.getElementById('successView');
+    const historyView = document.getElementById('historyView');
+    
+    if (mainForm) mainForm.style.display = isFormView ? 'block' : 'none';
+    if (successView) successView.style.display = viewName === 'success' ? 'block' : 'none';
+    if (historyView) {
+      historyView.style.display = viewName === 'history' ? 'block' : 'none';
+      if (viewName === 'history') {
+        historyView.classList.add('active');
+      }
+    }
+    const inputNav = document.getElementById('inputNavBtn');
+    const historyNav = document.getElementById('historyNavBtn');
+    const aiNav = document.getElementById('aiNavBtn');
+    const stepIndicator = document.querySelector('.step-indicator');
+    if (inputNav) inputNav.classList.toggle('active', viewName === 'input' || viewName === 'success');
+    if (historyNav) historyNav.classList.toggle('active', viewName === 'history');
+    if (aiNav) aiNav.classList.toggle('active', viewName === 'ai');
+    if (stepIndicator) stepIndicator.style.display = viewName === 'ai' ? 'none' : '';
+    window.scrollTo({top: 0, behavior: 'smooth'});
+  }
+
+// ==========================================================================
+// ■SECTION 5. アクションプランの表示
+//   サーバーから受け取ったアクションプランを画面に出します（マイ週報／来週の打ち手の両方で使用）。
+// ==========================================================================
+
+function renderActionPlan(plan) {
+    const content = document.getElementById('actionPlanContent');
+    if (!content) return;
+    if (!plan || !plan.available) {
+      content.innerHTML = `<div><i class="fa-solid fa-circle-info"></i> ${escapeHtml((plan && plan.message) || 'アクションプランを取得できませんでした。')}</div>`;
+      return;
+    }
+    const source = [plan.sourceTitle || plan.sourceDate, plan.tabTitle, plan.docUpdatedAtText ? `取得日時 ${plan.docUpdatedAtText}` : ''].filter(Boolean).join('｜');
+    content.innerHTML = `<div class="action-plan-source">${escapeHtml(source)}</div><div class="action-plan-text">${escapeHtml(plan.text || '記載なし')}</div>`;
+  }
+
+// ==========================================================================
+// ■SECTION 6. SAL終了理由の入力欄
+//   帯同・展示会・架電・マイ週報のSAL修正で共通の、終了理由の選択欄の動き。
+// ==========================================================================
+
+function handleSalLostReasonSelect(select) {
+  const panel = select.closest('.sal-lost-reason-panel');
+  const other = panel ? panel.querySelector('.sal-lost-reason-other') : null;
+  if (!other) return;
+
+
+  const isOther = select.value === 'その他' || select.value.indexOf('その他') >= 0;
+  other.style.display = isOther ? 'block' : 'none';
+  if (!isOther) other.value = '';
+}
+
+// ==========================================================================
+// ■SECTION 7. 使い方・相談（ヘルプ／Slack問い合わせ）
+//   ヘルプの開閉と、問い合わせフォーム（内容を確認してから Slack へ送信）。
+// ==========================================================================
+
+function openHelpSupportForm() {
+    cancelHelpInquiryConfirm();
+    populateHelpInquiryContextSelectors();
+    const form = document.getElementById('helpSupportForm');
+    if (!form) return;
+    form.hidden = false;
+    window.setTimeout(() => {
+      form.scrollIntoView({behavior:'smooth', block:'start'});
+      const category = document.getElementById('helpInquiryCategory');
+      if (category) category.focus({preventScroll:true});
+    }, 40);
+  }
+
+function closeHelpSupportForm() {
+    cancelHelpInquiryConfirm();
+    const form = document.getElementById('helpSupportForm');
+    if (form) form.hidden = true;
+  }
+
+function populateHelpInquiryContextSelectors() {
+    const weekSelect = document.getElementById('helpInquiryWeek');
+    if (!weekSelect) return;
+    const options = (typeof weeklyEntryOptions !== 'undefined' && Array.isArray(weeklyEntryOptions))
+      ? weeklyEntryOptions
+      : [];
+    weekSelect.innerHTML = '';
+    const emptyOption = document.createElement('option');
+    emptyOption.value = '';
+    emptyOption.textContent = '選択しない';
+    weekSelect.appendChild(emptyOption);
+    options.forEach(option => {
+      const item = document.createElement('option');
+      item.value = String(option.weekKey || '');
+      item.textContent = String(option.label || option.weekKey || '');
+      weekSelect.appendChild(item);
+    });
+    const currentWeekKey = typeof selectedReportWeekKey !== 'undefined'
+      ? String(selectedReportWeekKey || '')
+      : '';
+    weekSelect.value = Array.from(weekSelect.options).some(option => option.value === currentWeekKey)
+      ? currentWeekKey
+      : '';
+    updateHelpInquiryDayOptions();
+  }
+
+function updateHelpInquiryDayOptions() {
+    const weekSelect = document.getElementById('helpInquiryWeek');
+    const daySelect = document.getElementById('helpInquiryDay');
+    if (!daySelect) return;
+    const weekKey = weekSelect ? String(weekSelect.value || '') : '';
+    daySelect.innerHTML = '';
+    const emptyOption = document.createElement('option');
+    emptyOption.value = '';
+    emptyOption.textContent = '選択しない';
+    daySelect.appendChild(emptyOption);
+    if (!weekKey) return;
+    const monday = new Date(weekKey + 'T12:00:00');
+    if (Number.isNaN(monday.getTime())) return;
+    const weekdays = ['日', '月', '火', '水', '木', '金', '土'];
+    for (let offset = 0; offset < 5; offset += 1) {
+      const date = new Date(monday.getTime());
+      date.setDate(monday.getDate() + offset);
+      const year = date.getFullYear();
+      const month = String(date.getMonth() + 1).padStart(2, '0');
+      const day = String(date.getDate()).padStart(2, '0');
+      const item = document.createElement('option');
+      item.value = year + '-' + month + '-' + day;
+      item.textContent = (date.getMonth() + 1) + '/' + date.getDate() + '（' + weekdays[date.getDay()] + '）';
+      daySelect.appendChild(item);
+    }
+    const currentDate = typeof selectedActivityDate !== 'undefined'
+      ? String(selectedActivityDate || '')
+      : '';
+    if (Array.from(daySelect.options).some(option => option.value === currentDate)) {
+      daySelect.value = currentDate;
+    }
+  }
+
+function updateHelpInquiryCount(textarea) {
+    const counter = document.getElementById('helpInquiryCount');
+    if (counter) counter.textContent = String((textarea && textarea.value || '').length) + '/300';
+  }
+
+function submitHelpInquiry(button) {
+    const weekSelect = document.getElementById('helpInquiryWeek');
+    const daySelect = document.getElementById('helpInquiryDay');
+    const category = document.getElementById('helpInquiryCategory');
+    const textarea = document.getElementById('helpInquiryText');
+    const confirmBox = document.getElementById('helpSupportConfirm');
+    const categoryValue = category ? category.value : '';
+    const inquiryValue = textarea ? textarea.value.trim() : '';
+    if (!categoryValue) {
+      openAlert('問い合わせ種別を選択してください。');
+      if (category) category.focus();
+      return;
+    }
+    if (!inquiryValue) {
+      openAlert('問い合わせ内容を入力してください。');
+      if (textarea) textarea.focus();
+      return;
+    }
+    if (typeof google === 'undefined' || !google.script || !google.script.run) {
+      openAlert('Slack通知は公開中の週報アプリから利用してください。');
+      return;
+    }
+    if (!confirmBox) {
+      openAlert('送信内容の確認欄を表示できませんでした。画面を再読み込みしてください。');
+      return;
+    }
+    const selectedWeekOption = weekSelect && weekSelect.selectedIndex >= 0
+      ? weekSelect.options[weekSelect.selectedIndex]
+      : null;
+    const selectedDayOption = daySelect && daySelect.selectedIndex >= 0
+      ? daySelect.options[daySelect.selectedIndex]
+      : null;
+    const weekLabel = weekSelect && weekSelect.value && selectedWeekOption
+      ? selectedWeekOption.textContent
+      : '未選択';
+    const dayLabel = daySelect && daySelect.value && selectedDayOption
+      ? selectedDayOption.textContent
+      : '未選択';
+    confirmBox.dataset.weekLabel = weekLabel;
+    confirmBox.dataset.dayLabel = dayLabel;
+    confirmBox.dataset.category = categoryValue;
+    confirmBox.dataset.inquiry = inquiryValue;
+    const weekPreview = document.getElementById('helpConfirmWeek');
+    const dayPreview = document.getElementById('helpConfirmDay');
+    const categoryPreview = document.getElementById('helpConfirmCategory');
+    const inquiryPreview = document.getElementById('helpConfirmInquiry');
+    if (weekPreview) weekPreview.textContent = weekLabel;
+    if (dayPreview) dayPreview.textContent = dayLabel;
+    if (categoryPreview) categoryPreview.textContent = categoryValue;
+    if (inquiryPreview) inquiryPreview.textContent = inquiryValue;
+    if (weekSelect) weekSelect.disabled = true;
+    if (daySelect) daySelect.disabled = true;
+    if (category) category.disabled = true;
+    if (textarea) textarea.disabled = true;
+    if (button) button.hidden = true;
+    confirmBox.hidden = false;
+    window.setTimeout(() => confirmBox.scrollIntoView({behavior:'smooth', block:'nearest'}), 30);
+  }
+
+function cancelHelpInquiryConfirm() {
+    const confirmBox = document.getElementById('helpSupportConfirm');
+    const weekSelect = document.getElementById('helpInquiryWeek');
+    const daySelect = document.getElementById('helpInquiryDay');
+    const category = document.getElementById('helpInquiryCategory');
+    const textarea = document.getElementById('helpInquiryText');
+    const submitButton = document.getElementById('helpSupportSubmitBtn');
+    if (confirmBox) confirmBox.hidden = true;
+    if (weekSelect) weekSelect.disabled = false;
+    if (daySelect) daySelect.disabled = false;
+    if (category) category.disabled = false;
+    if (textarea) textarea.disabled = false;
+    if (submitButton) {
+      submitButton.hidden = false;
+      submitButton.disabled = false;
+    }
+  }
+
+function confirmHelpInquirySend(button) {
+    const confirmBox = document.getElementById('helpSupportConfirm');
+    if (!confirmBox) return;
+    const categoryValue = confirmBox.dataset.category || '';
+    const inquiryValue = confirmBox.dataset.inquiry || '';
+    if (!categoryValue || !inquiryValue) {
+      openAlert('送信内容が見つかりません。入力画面に戻って確認してください。');
+      return;
+    }
+    const originalHtml = button ? button.innerHTML : '';
+    let completed = false;
+    if (button) {
+      button.disabled = true;
+      button.innerHTML = '<i class="fa-solid fa-spinner fa-spin me-1"></i>送信中...';
+    }
+    const timeoutId = window.setTimeout(() => {
+      if (completed) return;
+      completed = true;
+      if (button) {
+        button.disabled = false;
+        button.innerHTML = originalHtml;
+      }
+      openAlert('Slack送信の応答を確認できませんでした。Slackに届いていないことを確認してから、もう一度お試しください。');
+    }, 30000);
+    try {
+      google.script.run
+        .withSuccessHandler(result => {
+          if (completed) return;
+          completed = true;
+          window.clearTimeout(timeoutId);
+          const category = document.getElementById('helpInquiryCategory');
+          const textarea = document.getElementById('helpInquiryText');
+          if (category) category.value = '';
+          if (textarea) {
+            textarea.value = '';
+            updateHelpInquiryCount(textarea);
+          }
+          cancelHelpInquiryConfirm();
+          if (button) {
+            button.disabled = false;
+            button.innerHTML = originalHtml;
+          }
+          openAlert(result && result.message ? result.message : '管理者へSlackで問い合わせを送りました。');
+        })
+        .withFailureHandler(error => {
+          if (completed) return;
+          completed = true;
+          window.clearTimeout(timeoutId);
+          if (button) {
+            button.disabled = false;
+            button.innerHTML = originalHtml;
+          }
+          openAlert(error && error.message ? error.message : 'Slack通知に失敗しました。');
+        })
+        .sendWeeklyAppHelpRequest({
+          weekLabel: confirmBox.dataset.weekLabel || '未選択',
+          dayLabel: confirmBox.dataset.dayLabel || '未選択',
+          category: categoryValue,
+          inquiry: inquiryValue
+        });
+    } catch (error) {
+      if (completed) return;
+      completed = true;
+      window.clearTimeout(timeoutId);
+      if (button) {
+        button.disabled = false;
+        button.innerHTML = originalHtml;
+      }
+      openAlert(error && error.message ? error.message : 'Slack通知を開始できませんでした。');
+    }
+  }
+
+function openAppHelp() {
+    const modal = document.getElementById('helpModal');
+    if (!modal) return;
+    modal.classList.add('is-open');
+    modal.setAttribute('aria-hidden', 'false');
+    document.body.classList.add('help-open');
+    const closeButton = modal.querySelector('.help-close');
+    if (closeButton) closeButton.focus();
+  }
+
+function closeAppHelp() {
+    const modal = document.getElementById('helpModal');
+    if (!modal) return;
+    modal.classList.remove('is-open');
+    modal.setAttribute('aria-hidden', 'true');
+    document.body.classList.remove('help-open');
+    const helpButton = document.getElementById('helpFab');
+    if (helpButton) helpButton.focus();
+  }
+
+function closeAppHelpOnBackdrop(event) {
+    if (event && event.target === event.currentTarget) closeAppHelp();
+  }
+
+// ==========================================================================
+// ■SECTION 8. 起動時の登録
+//   ページ読み込み時に1回だけ登録する処理（Escキーでヘルプを閉じる）。
+// ==========================================================================
+
+document.addEventListener('keydown', function(event) {
+    if (event.key === 'Escape') {
+      const modal = document.getElementById('helpModal');
+      if (modal && modal.classList.contains('is-open')) closeAppHelp();
+    }
+  });
