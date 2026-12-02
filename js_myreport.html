@@ -1,0 +1,1351 @@
+// ============================================================================
+// ファイル: js_myreport.html（マイ週報ページ専用の JavaScript）
+// ============================================================================
+// マイ週報（page_myreport.html）の動きのすべてです。Qのサマリー、週報の履歴・修正、SAL進捗の修正、SAL着地見込み、
+// アクションプラン表示が入っています。入力ページの動きは js_input.html にあります。
+// 中身は純粋な JavaScript です（<script> タグは書かない）。
+//
+// 【読み込まれ方】
+//   page_myreport.html の末尾で include("js_myreport")（HTMLテンプレートの取り込み）で、js_common の後に読み込まれる。
+//   ページを開く → SECTION 8「起動・イベント登録」 の window.onload → SECTION 2「起動・データ読み込み・タブ切り替え」 の loadMyReports が getMyReportHistory を呼び、renderMyReports で描画する。
+//   ?section=sal で開くと「SAL進捗を修正」タブから始まる（入力ページの停滞アラートのリンク先）。
+//
+// 【目次】 …「■SECTION 番号」で検索すると、その場所に飛べます
+//   1. このページの状態（変数） … 読み込み済みの履歴・選択中のタブなど
+//   2. 起動・データ読み込み・タブ切り替え … getMyReportHistory の取得と反映
+//        - loadMyReports：サーバーからマイ週報のデータを取得
+//        - renderMyReports：取得したデータを画面に反映
+//        - setMyReportSection
+//   3. サマリーと期間比較 … Qの数字、前月・前週との比較
+//   4. カレンダー表示 … 月カレンダー（入力済みの日）
+//   5. 週報の履歴カード … 週ごとの活動内容の表示
+//        - createHistoryCard
+//   6. SAL進捗を修正 … 状態・終了理由の更新、3日間以上停滞の表示
+//        - renderPendingSalCases
+//        - updateSalCase：SAL進捗の更新ボタン（終了理由つき）
+//   7. SAL着地見込み・アクションプラン … シミュレーターとアクションプランの更新
+//   8. 起動・イベント登録 … window.onload
+//
+// 【このファイルが呼ぶサーバー関数（google.script.run。実体は server_main.gs）】
+//   updateSalProgress、saveSalSimulatorConfig、getMyReportHistory、getMyActionPlan
+//
+// 【やりたいこと → 触る場所】
+//   サマリーに数字を足す ………………………………… SECTION 2「起動・データ読み込み・タブ切り替え」 の renderMyReports（サーバー側は getMyReportHistory）
+//   週報の履歴カードの表示内容 ……………………… SECTION 5「週報の履歴カード」
+//   SAL進捗の修正画面（停滞の表示・終了理由） … SECTION 6「SAL進捗を修正」
+//   「この週／この日を修正」で入力ページへ移動 … SECTION 2「起動・データ読み込み・タブ切り替え」 の editHistoryWeek / editHistoryDate
+//
+// 【関連ファイル】
+//   js_common.html … 両ページ共通の部品
+//   page_myreport.html … 画面の枠(HTML)
+//   server_main.gs … getMyReportHistory / updateSalProgress などの実体
+// ======================== ここからコード ========================
+
+// ==========================================================================
+// ■SECTION 1. このページの状態（変数）
+//   ページを開いている間だけ覚えておく値です。
+// ==========================================================================
+
+let myReportHistory = [];
+
+let selectedHistoryPeriod = '0';
+
+let myReportComparison = {};
+
+let historyCompareMode = 'week';
+
+let pendingSalCases = [];
+
+let salCaseFilter = "pending";
+
+let myReportSection = "summary";
+
+let myDailyCheckins = [];
+
+let historyCalendarMonth = null;
+
+// ==========================================================================
+// ■SECTION 2. 起動・データ読み込み・タブ切り替え
+//   サーバーからマイ週報の全データを取得して描画します。タブ（サマリー／週報履歴／SAL進捗）の切り替えと、入力ページへの移動もここです。
+// ==========================================================================
+
+function setMyReportSection(section) {
+    myReportSection = section;
+    
+    // 上部サブナビゲーションボタンのアクティブ切り替え
+    document.querySelectorAll('.myreport-subnav-btn').forEach(btn => {
+      if (btn.dataset.myreportTab === section) {
+        btn.classList.add('active');
+      } else {
+        btn.classList.remove('active');
+      }
+    });
+    
+    // 表示コンテンツの切り替え
+    document.querySelectorAll('#historyView [data-myreport-section]').forEach(item => {
+      item.hidden = (item.dataset.myreportSection !== section);
+    });
+  }
+
+function setupMyReportSections() {
+  const view = document.getElementById('historyView');
+  if (!view) return;
+  
+  if (view.dataset.sectionReady !== 'true') {
+    const summary = [
+      document.getElementById('actionPlanPanel'),
+      view.querySelectorAll('.history-block-title')[0],
+      view.querySelector('.history-summary'),
+      document.getElementById('salSimulatorPanel'),
+      view.querySelector('.history-tag-summary'),
+      view.querySelector('.history-summary-note'),
+      document.getElementById('historyCompareToggle'),
+      document.getElementById('historyComparePanel')
+    ];
+    const history = [
+      document.getElementById('historyNotice'),
+      view.querySelectorAll('.history-block-title')[1],
+      document.getElementById('historyMonthCalendar'),
+      view.querySelector('.history-week-switch'),
+      document.getElementById('historyMonthPicker'),
+      document.getElementById('historyList')
+    ];
+    summary.filter(Boolean).forEach(item => item.dataset.myreportSection = 'summary');
+    history.filter(Boolean).forEach(item => item.dataset.myreportSection = 'history');
+    view.dataset.sectionReady = 'true';
+  }
+
+
+  document.querySelectorAll('#historyView [data-myreport-section]').forEach(item => {
+    item.hidden = (item.dataset.myreportSection !== myReportSection);
+  });
+}
+
+function goToInputPage(params) {
+    const query = Object.keys(params || {}).filter(key => params[key]).map(key => encodeURIComponent(key) + '=' + encodeURIComponent(params[key])).join('&');
+    window.open(PORTAL_URL + '?page=input' + (query ? '&' + query : ''), '_top');
+  }
+
+function editHistoryWeek(weekKey) {
+    goToInputPage({week: weekKey});
+  }
+
+function editHistoryDate(dateKey) {
+    const date = parseHistoryDateKey(dateKey);
+    if (!date) return;
+    goToInputPage({week: mondayKeyForDate(date), date: dateKey});
+  }
+
+// ---- 前回表示した内容（このブラウザだけに保存。ほかの人・ほかの端末には共有されない） ----
+// 同じ人（INITIAL.viewer）のデータで、24時間以内のものだけを使う。使わない場合は USE_LAST_MY_REPORT を false にする
+const USE_LAST_MY_REPORT = true;
+const LAST_MY_REPORT_KEY = 'myReportLast:v1';
+const LAST_MY_REPORT_MAX_AGE_MS = 24 * 60 * 60 * 1000;
+
+function readLastMyReport() {
+  if (!USE_LAST_MY_REPORT || !INITIAL.viewer) return null;
+  try {
+    const saved = JSON.parse(localStorage.getItem(LAST_MY_REPORT_KEY) || 'null');
+    if (!saved || saved.viewer !== INITIAL.viewer || !saved.data) return null;
+    if (Date.now() - Number(saved.savedAt || 0) > LAST_MY_REPORT_MAX_AGE_MS) return null;
+    return saved.data;
+  } catch (error) {
+    return null;
+  }
+}
+
+function saveLastMyReport(data) {
+  if (!USE_LAST_MY_REPORT || !INITIAL.viewer || !data) return;
+  try {
+    localStorage.setItem(LAST_MY_REPORT_KEY, JSON.stringify({ viewer: INITIAL.viewer, savedAt: Date.now(), data: data }));
+  } catch (error) { /* 保存できなくても画面は動く */ }
+}
+
+// 「前回の内容を表示中・最新に更新しています」の小さな表示
+function setMyReportRefreshing(active) {
+  let note = document.getElementById('myReportRefreshingNote');
+  if (!active) {
+    if (note) note.remove();
+    return;
+  }
+  if (!note) {
+    note = document.createElement('div');
+    note.id = 'myReportRefreshingNote';
+    note.setAttribute('role', 'status');
+    note.style.cssText = 'position:fixed; left:50%; bottom:16px; transform:translateX(-50%); z-index:2000; background:#0f172a; color:#fff; padding:8px 14px; border-radius:999px; font-size:0.8rem; font-weight:bold; box-shadow:0 4px 12px rgba(0,0,0,.2); max-width:calc(100% - 32px);';
+    note.innerHTML = '<i class="fa-solid fa-rotate fa-spin"></i> 前回の内容を表示中・最新に更新しています';
+    document.body.appendChild(note);
+  }
+}
+
+function openMyReportRefreshError(error) {
+  const message = error && error.message ? error.message : String(error || '');
+  if (typeof openAlert === 'function') {
+    openAlert('最新の内容を読み込めませんでした。前回の内容を表示しています。<br>' + escapeHtml(message));
+  }
+}
+
+function loadMyReports(forceReload) {
+    if (historyLoaded && !forceReload) return;
+    
+    // 強制更新時は数値をリセットして確実に再計算させる
+    if (forceReload) {
+      historyLoaded = false;
+      document.getElementById('historyTaido').textContent = '-';
+      document.getElementById('historySal').textContent = '-';
+      const inboundEl = document.getElementById('historyInbound');
+      if (inboundEl) inboundEl.textContent = '-';
+      document.getElementById('historySalRate').textContent = '-%';
+    }
+    document.getElementById('historyList').innerHTML = '<div class="history-empty"><i class="fa-solid fa-spinner fa-spin"></i><div class="mt-2 fw-bold">履歴を読み込んでいます</div></div>';
+    if (isAppsScriptRuntime()) {
+      // 2026-10-27：前回表示した内容があれば先に出し、最新の集計が届いたら差し替える
+      const lastData = forceReload ? null : readLastMyReport();
+      if (lastData) {
+        renderMyReports(lastData);
+        setMyReportRefreshing(true);
+      }
+      google.script.run
+        .withSuccessHandler(data => {
+          setMyReportRefreshing(false);
+          saveLastMyReport(data);
+          renderMyReports(data);
+        })
+        .withFailureHandler(error => {
+          setMyReportRefreshing(false);
+          if (lastData) {
+            // 前回の内容は出ているので、画面は消さずに知らせるだけにする
+            historyLoaded = false;
+            openMyReportRefreshError(error);
+            return;
+          }
+          markAppStage('data');
+          historyLoaded = false;
+          document.getElementById('historyList').innerHTML = `<div class="history-empty"><div class="history-empty-icon"><i class="fa-solid fa-triangle-exclamation"></i></div><div class="fw-bold">履歴を読み込めませんでした</div><div class="small mt-2">${escapeHtml(error && error.message ? error.message : error)}</div></div>`;
+        })
+        .getMyReportHistory(Boolean(forceReload));
+    } else {
+      renderMyReports(createPreviewHistory());
+    }
+  }
+
+// ==========================================================================
+// 2026-11-17：Qの活動記録（カード）を 今Q／前Q で切り替える
+//   前Q は、サーバー（getMyReportHistory）が返す previousQuarter.summary を出す。前週比・前月比は今Qのときだけ出す。
+// ==========================================================================
+let myReportQuarter = 'current';
+let myPreviousQuarter = null;
+
+let myPreviousQuarterLoading = false;
+
+// 前Q は押したときだけ読み込む（ふだんは読まないので、マイデータを開く速さは変わらない）。一度読んだら、ページを開き直すまで使い回す
+function setMyReportQuarter(which) {
+  if (which !== 'previous') { myReportQuarter = 'current'; renderQuarterSummary(); return; }
+  if (myPreviousQuarter) { myReportQuarter = 'previous'; renderQuarterSummary(); return; }
+  if (myPreviousQuarterLoading) return;
+  myPreviousQuarterLoading = true;
+  const pill = document.getElementById('historyQuarterLabel');
+  if (pill) pill.innerHTML = '<i class="fa-solid fa-spinner fa-spin"></i> 前Qを読み込み中';
+  const done = data => {
+    myPreviousQuarterLoading = false;
+    myPreviousQuarter = data || null;
+    myReportQuarter = myPreviousQuarter ? 'previous' : 'current';
+    renderQuarterSummary();
+  };
+  if (!isAppsScriptRuntime()) {
+    window.setTimeout(() => done({ label: '前Q（プレビュー）', summary: { taido: 20, sal: 8, salRate: 40, inbound: 2, callSal: 1, exhibitionSal: 1, partnerSal: 3, totalSal: 15, activityTags: {} } }), 600);
+    return;
+  }
+  google.script.run
+    .withSuccessHandler(done)
+    .withFailureHandler(error => { myPreviousQuarterLoading = false; renderQuarterSummary(); openAlert('前Qの記録を読み込めませんでした。<br>' + escapeHtml(errorMessage(error))); })
+    .getPreviousQuarterSummary();
+}
+
+function ensureQuarterToggle_() {
+  const pill = document.getElementById('historyQuarterLabel');
+  if (!pill || document.getElementById('historyQuarterToggle')) return;
+  const wrap = document.createElement('div');
+  wrap.id = 'historyQuarterToggle';
+  wrap.setAttribute('role', 'group');
+  wrap.setAttribute('aria-label', '表示するQ');
+  wrap.style.cssText = 'display:inline-flex;gap:4px;margin-right:6px;vertical-align:middle;';
+  wrap.innerHTML = ['current:今Q', 'previous:前Q'].map(v => '<button type="button" data-q="' + v.split(':')[0] + '" onclick="setMyReportQuarter(this.dataset.q)" style="border:1px solid #cbd5e1;background:#fff;color:#334155;border-radius:999px;padding:3px 12px;font-size:.78rem;font-weight:800;">' + v.split(':')[1] + '</button>').join('');
+  pill.parentNode.insertBefore(wrap, pill);
+}
+
+function renderQuarterSummary() {
+  ensureQuarterToggle_();
+  const isPrev = myReportQuarter === 'previous' && myPreviousQuarter;
+  const summary = (isPrev ? myPreviousQuarter.summary : myReportSummary) || {};
+  document.querySelectorAll('#historyQuarterToggle button').forEach(b => {
+    const active = b.dataset.q === (isPrev ? 'previous' : 'current');
+    b.style.background = active ? '#0f172a' : '#fff';
+    b.style.color = active ? '#fff' : '#334155';
+    b.style.borderColor = active ? '#0f172a' : '#cbd5e1';
+  });
+  document.getElementById('historyQuarterLabel').textContent = isPrev ? (myPreviousQuarter.label || '前Q') : (myReportPeriod.quarterLabel || 'Q期間');
+  // 前週比・前月比は今Qのときだけ（前Qでは意味がないので隠す）
+  document.querySelectorAll('.history-summary-compare').forEach(el => { el.style.display = isPrev ? 'none' : ''; });
+  const tagTitle = document.querySelector('.history-tag-summary-title span');
+  if (tagTitle) tagTitle.textContent = isPrev ? '前Qの活動タグ' : '今Qの活動タグ';
+    document.getElementById('historyTaido').textContent = `${summary.taido || 0}件`;
+    document.getElementById('historySal').textContent = `${summary.sal || 0}件`;
+    const inboundEl = document.getElementById('historyInbound');
+    if (inboundEl) inboundEl.textContent = `${summary.inbound || 0}件`;
+    // ▼▼▼ ここを追加 ▼▼▼
+    const callSalEl = document.getElementById('historyCallSal');
+    if (callSalEl) callSalEl.textContent = `${summary.callSal || 0}件`;
+    const totalSalEl = document.getElementById('historyTotalSal');
+    if (totalSalEl) totalSalEl.textContent = `${summary.totalSal || 0}件`;
+    // 2026-11-12：総SALの下の説明を「実際に足している中身（内訳）」に置き換え（page_myreport は変更不要）
+    const totalSalLabelEl = totalSalEl && totalSalEl.parentElement ? totalSalEl.parentElement.querySelector('.history-summary-label') : null;
+    if (totalSalLabelEl) {
+      const parts = [
+        ['帯同', summary.sal], ['インバウンド', summary.inbound], ['架電', summary.callSal],
+        ['展示会・セミナー', summary.exhibitionSal], ['打合せ', summary.partnerSal]
+      ];
+      totalSalLabelEl.textContent = '内訳 ' + parts.map(p => `${p[0]}${p[1] || 0}`).join('＋');
+    }
+    // ▲▲▲ ここまで ▲▲▲
+    document.getElementById('historySalRate').textContent = `${summary.salRate || 0}%`;
+    const activityTags = summary.activityTags || {};
+    // 2026-10-13：Sync・AE同席は週報で拾わなくなったため、欄ごと外した（page_myreport の該当の欄も削除）
+    const activityTagElements = {
+      companyReview: 'historyTagCompanyReview',
+      travel: 'historyTagTravel',
+      meal: 'historyTagMeal',
+      exhibitionSeminar: 'historyTagExhibitionSeminar',
+      meeting: 'historyTagMeeting'
+    };
+    Object.keys(activityTagElements).forEach(key => {
+      const element = document.getElementById(activityTagElements[key]);
+      if (element) element.textContent = `${activityTags[key] || 0}件`;
+    });
+  if (!isPrev) renderHistorySummaryDeltas();
+}
+
+function renderMyReports(data) {
+    markAppStage('data');
+    historyLoaded = true;
+    const summary = data.summary || {taido:0, sal:0, mtg:0, study:0, future:0, salRate:0};
+    myReportUser = data.user || {};
+    myReportSummary = summary;
+    myReportComparison = data.comparison || {};
+    myReportPeriod = data.period || {};
+    myActionPlan = data.actionPlan || {};
+    myDailyCheckins = data.dailyCheckins || [];
+    pendingSalCases = data.salCases || data.pendingSalCases || [];
+    document.getElementById('historyName').textContent = (data.user && data.user.name) || currentUserName || "回答者";
+    renderQuarterSummary();   // 2026-11-17：Qの数字のカードは、今Q／前Q を切り替えて出す
+    renderPendingSalCases(pendingSalCases);
+    renderActionPlan(myActionPlan);
+    const pendingCount = pendingSalCases.filter(item => item.status === 'AE商談の日程調整中').length;
+    updatePendingSalBadge(pendingCount);
+    const salBadge = document.getElementById('salManagementBadge');
+    if (salBadge) { salBadge.textContent = pendingCount; salBadge.hidden = pendingCount === 0; }
+    const notice = document.getElementById('historyNotice');
+    notice.textContent = data.legacyNotice || "";
+    notice.style.display = data.legacyNotice ? 'block' : 'none';
+    const reports = data.reports || [];
+    myReportHistory = reports;
+    document.getElementById('historyLatest').textContent = reports.length
+      ? `最終提出：${reports[0].submittedAtText}`
+      : 'Q内の記録を表示';
+    updateHistoryWeekLabels();
+    updateHistoryMonthOptions();
+    setHistoryCompareMode(historyCompareMode);
+    selectHistoryPeriod(selectedHistoryPeriod);
+    setupMyReportSections();
+    if (!historyCalendarMonth) historyCalendarMonth = new Date(new Date().getFullYear(), new Date().getMonth(), 1);
+    renderHistoryMonthCalendar();
+    setMyReportSection(myReportSection);
+    initSalSimulator();
+    
+    // ヘルプ(使い方・相談)の「対象週」候補に、読み込んだ週報の週を使う（このページは入力ページの週一覧を読み込まないため）
+    weeklyEntryOptions = ((data && data.reports) || []).slice(0, 6).map(report => ({ weekKey: report.weekKey, label: report.weekLabel || report.weekKey }));
+  }
+
+// ==========================================================================
+// ■SECTION 3. サマリーと期間比較
+//   Qの累計や、選んだ期間の比較（増減の表示）。
+// ==========================================================================
+
+function historyWeekContextLabel(weekKey) {
+    const key=String(weekKey||'');
+    if(key===historyWeekKey(getRelativeMonday(0)))return '（今週）';
+    if(key===historyWeekKey(getRelativeMonday(-1)))return '（先週）';
+    return '';
+  }
+
+function parseHistoryDateKey(value) {
+    const parts=String(value||'').split('-').map(Number);
+    return parts.length===3&&parts.every(Number.isFinite)?new Date(parts[0],parts[1]-1,parts[2]):null;
+  }
+
+function formatReportWorkweekLabel(weekKey) {
+    const monday=parseHistoryDateKey(weekKey);if(!monday)return '対象週';
+    const friday=new Date(monday.getTime());friday.setDate(friday.getDate()+4);
+    const labels=['日','月','火','水','木','金','土'];
+    return (monday.getMonth()+1)+'/'+monday.getDate()+'（'+labels[monday.getDay()]+'）〜'+(friday.getMonth()+1)+'/'+friday.getDate()+'（'+labels[friday.getDay()]+'）';
+  }
+
+function mondayKeyForDate(date) {
+    const monday=new Date(date.getFullYear(),date.getMonth(),date.getDate());
+    const day=monday.getDay();monday.setDate(monday.getDate()-(day===0?6:day-1));
+    return historyWeekKey(monday);
+  }
+
+function selectHistoryPeriod(period) {
+    selectedHistoryPeriod = String(period);
+    document.querySelectorAll('.history-week-switch-btn').forEach(button => {
+      const isActive = button.dataset.historyPeriod === selectedHistoryPeriod;
+      button.classList.toggle('active', isActive);
+      button.setAttribute('aria-pressed', isActive ? 'true' : 'false');
+    });
+    const list = document.getElementById('historyList');
+    const countLabel = document.getElementById('historyReportCount');
+    const monthPicker = document.getElementById('historyMonthPicker');
+    if (selectedHistoryPeriod === 'past') {
+      monthPicker.classList.add('show');
+      renderSelectedHistoryMonth();
+      return;
+    }
+    monthPicker.classList.remove('show');
+    const offset = Number(selectedHistoryPeriod) || 0;
+    const monday = getRelativeMonday(offset);
+    const targetKey = historyWeekKey(monday);
+    const report = myReportHistory.find(item => getReportWeekKey(item) === targetKey);
+    countLabel.textContent = `${monday.getMonth() + 1}/${monday.getDate()}の週`;
+    if (report) {
+      list.innerHTML = createHistoryCard(report, 0);
+      return;
+    }
+    const periodName = offset === 0 ? '今週' : offset === -1 ? '先週' : '先々週';
+    const message = offset === 0 ? '提出すると、この画面ですぐに確認できます。' : 'この週に提出された記録はありません。';
+    list.innerHTML = historyPeriodEmptyHtml(`${periodName}の記録はまだありません`, message);
+  }
+
+function updateHistoryWeekLabels() {
+    document.getElementById('historyWeekDate0').textContent = formatHistoryWeekRange(getRelativeMonday(0));
+    document.getElementById('historyWeekDate1').textContent = formatHistoryWeekRange(getRelativeMonday(-1));
+    document.getElementById('historyWeekDate2').textContent = formatHistoryWeekRange(getRelativeMonday(-2));
+  }
+
+function updateHistoryMonthOptions() {
+    const select = document.getElementById('historyMonthSelect');
+    const months = myReportPeriod.months || [];
+    select.innerHTML = months.map(month => `<option value="${escapeHtml(month.key)}">${escapeHtml(month.label)}</option>`).join('');
+    if (myReportPeriod.currentMonthKey && months.some(month => month.key === myReportPeriod.currentMonthKey)) {
+      select.value = myReportPeriod.currentMonthKey;
+    } else if (months.length) {
+      select.value = months[months.length - 1].key;
+    }
+  }
+
+function renderSelectedHistoryMonth() {
+    const select = document.getElementById('historyMonthSelect');
+    const monthKey = select.value;
+    const selectedOption = select.options[select.selectedIndex];
+    const label = selectedOption ? selectedOption.textContent : '選択月';
+    const reports = myReportHistory.filter(report => getReportMonthKey(report) === monthKey);
+    document.getElementById('historyReportCount').textContent = label;
+    document.getElementById('historyList').innerHTML = reports.length
+      ? reports.map((report, index) => createHistoryCard(report, index)).join('')
+      : historyPeriodEmptyHtml(`${label}の記録はありません`, 'この月に提出された記録はありません。');
+  }
+
+function renderHistorySummaryDeltas() {
+    const empty = {taido:0, sal:0, mtg:0, study:0, salRate:0};
+    const currentWeek = myReportComparison.currentWeek || empty;
+    const previousWeek = myReportComparison.previousWeek || empty;
+    const currentMonth = myReportComparison.currentMonth || empty;
+    const previousMonth = myReportComparison.previousMonth || empty;
+    
+    setHistoryDelta('historyTaidoWeekDelta', currentWeek.taido - previousWeek.taido, '件');
+    setHistoryDelta('historyTaidoMonthDelta', currentMonth.taido - previousMonth.taido, '件');
+    setHistoryDelta('historySalWeekDelta', currentWeek.sal - previousWeek.sal, '件');
+    setHistoryDelta('historySalMonthDelta', currentMonth.sal - previousMonth.sal, '件');
+    setHistoryDelta('historyInboundWeekDelta', (currentWeek.inbound || 0) - (previousWeek.inbound || 0), '件');
+    setHistoryDelta('historyInboundMonthDelta', (currentMonth.inbound || 0) - (previousMonth.inbound || 0), '件');  
+    // 2026-11-12：historyMtgMonthDelta（勉強会の数で計算していた・画面に欄もない）は削除
+
+
+    // ▼▼▼ ここを追加 ▼▼▼
+    setHistoryDelta('historyCallSalWeekDelta', (currentWeek.callSal || 0) - (previousWeek.callSal || 0), '件');
+    setHistoryDelta('historyCallSalMonthDelta', (currentMonth.callSal || 0) - (previousMonth.callSal || 0), '件');
+    setHistoryDelta('historyTotalSalWeekDelta', (currentWeek.totalSal || 0) - (previousWeek.totalSal || 0), '件');
+    setHistoryDelta('historyTotalSalMonthDelta', (currentMonth.totalSal || 0) - (previousMonth.totalSal || 0), '件');
+    // ▲▲▲ ここまで ▲▲▲
+
+
+    setHistoryDelta('historyRateWeekDelta', currentWeek.salRate - previousWeek.salRate, 'pt');
+    setHistoryDelta('historyRateMonthDelta', currentMonth.salRate - previousMonth.salRate, 'pt');
+  }
+
+function setHistoryDelta(id, value, unit) {
+    const targetEl = document.getElementById(id);
+    if (!targetEl) return;
+    targetEl.textContent = `${value > 0 ? '+' : value < 0 ? '−' : '±'}${Math.abs(value)}${unit}`;
+    targetEl.classList.remove('is-up', 'is-down', 'is-flat');
+    targetEl.classList.add(value > 0 ? 'is-up' : value < 0 ? 'is-down' : 'is-flat');
+}
+
+function toggleHistoryComparison() {
+    const panel = document.getElementById('historyComparePanel');
+    const button = document.getElementById('historyCompareToggle');
+    const isOpen = panel.classList.toggle('open');
+    button.classList.toggle('open', isOpen);
+    button.setAttribute('aria-expanded', isOpen ? 'true' : 'false');
+    if (isOpen) setHistoryCompareMode(historyCompareMode);
+  }
+
+function setHistoryCompareMode(mode) {
+    historyCompareMode = mode === 'month' ? 'month' : 'week';
+    document.querySelectorAll('.history-compare-mode-btn').forEach(button => {
+      button.classList.toggle('active', button.dataset.compareMode === historyCompareMode);
+    });
+    const options = historyCompareMode === 'month'
+      ? (myReportPeriod.compareMonths || [])
+      : (myReportPeriod.weeks || []);
+    const optionHtml = options.map(option => `<option value="${escapeHtml(option.key)}">${escapeHtml(option.label)}</option>`).join('');
+    const selectA = document.getElementById('historyCompareA');
+    const selectB = document.getElementById('historyCompareB');
+    selectA.innerHTML = optionHtml;
+    selectB.innerHTML = optionHtml;
+    const defaultA = historyCompareMode === 'month' ? myReportPeriod.currentMonthKey : myReportPeriod.currentWeekKey;
+    const defaultB = historyCompareMode === 'month' ? myReportPeriod.previousMonthKey : myReportPeriod.previousWeekKey;
+    if (options.some(option => option.key === defaultA)) selectA.value = defaultA;
+    if (options.some(option => option.key === defaultB)) selectB.value = defaultB;
+    renderHistoryComparison();
+  }
+
+function renderHistoryComparison() {
+    const keyA = document.getElementById('historyCompareA').value;
+    const keyB = document.getElementById('historyCompareB').value;
+    const summaryA = summarizeHistorySelection(historyCompareMode, keyA);
+    const summaryB = summarizeHistorySelection(historyCompareMode, keyB);
+    const rows = [
+      {label:'帯同', key:'taido', unit:'件'},
+      {label:'SAL化（帯同）', key:'sal', unit:'件'},
+      {label:'総SAL', key:'totalSal', unit:'件'},   // 2026-10-27：展示会・セミナー・架電・打合せ・インバウンドのSALも入れた合計
+      {label:'勉強会', key:'study', unit:'件'},
+      {label:'SAL化率', key:'salRate', unit:'%'}
+    ];
+    document.getElementById('historyCompareResults').innerHTML =
+      '<div class="history-compare-row is-head"><span>項目</span><span>期間A</span><span>期間B</span><span>差</span></div>'
+      + rows.map(row => {
+        const valueA = summaryA[row.key] || 0;
+        const valueB = summaryB[row.key] || 0;
+        const deltaUnit = row.key === 'salRate' ? 'pt' : row.unit;
+        return `<div class="history-compare-row"><span>${row.label}</span><span>${valueA}${row.unit}</span><span>${valueB}${row.unit}</span>${historyDeltaHtml(valueA - valueB, deltaUnit)}</div>`;
+      }).join('');
+  }
+
+function summarizeHistorySelection(mode, key) {
+    const reports = myReportHistory.filter(report => mode === 'month'
+      ? getReportMonthKey(report) === key
+      : getReportWeekKey(report) === key);
+    const summary = reports.reduce((result, report) => {
+      result.taido += report.counts.taido || 0;
+      result.sal += report.counts.sal || 0;
+      result.mtg += report.counts.mtg || 0;
+      result.study += report.counts.study || 0;
+      result.future += report.counts.future || 0;
+      result.totalSal += report.counts.totalSal || 0;
+      return result;
+    }, {taido:0, sal:0, mtg:0, study:0, future:0, totalSal:0});
+    summary.salRate = summary.taido > 0 ? Math.round(summary.sal / summary.taido * 100) : 0;
+    return summary;
+  }
+
+function historyDeltaHtml(value, unit) {
+    const className = value > 0 ? 'is-up' : value < 0 ? 'is-down' : 'is-flat';
+    const sign = value > 0 ? '+' : value < 0 ? '−' : '±';
+    return `<span class="history-delta ${className}">${sign}${Math.abs(value)}${unit}</span>`;
+  }
+
+function formatHistoryWeekRange(monday) {
+    const sunday = new Date(monday.getTime());
+    sunday.setDate(sunday.getDate() + 6);
+    return `${monday.getMonth() + 1}/${monday.getDate()}〜${sunday.getMonth() + 1}/${sunday.getDate()}`;
+  }
+
+function getReportWeekKey(report) {
+    if (report.weekKey) return String(report.weekKey);
+    const match = String(report.weekLabel || '').match(/(\d{4})年(\d{1,2})月(\d{1,2})日/);
+    if (!match) return '';
+    return `${match[1]}-${String(match[2]).padStart(2, '0')}-${String(match[3]).padStart(2, '0')}`;
+  }
+
+function getReportMonthKey(report) {
+    return report.monthKey ? String(report.monthKey) : getReportWeekKey(report).slice(0, 7);
+  }
+
+function historyPeriodEmptyHtml(title, message) {
+    return `<div class="history-period-empty"><i class="fa-regular fa-calendar-xmark"></i><strong>${escapeHtml(title)}</strong><span>${escapeHtml(message)}</span></div>`;
+  }
+
+// ==========================================================================
+// ■SECTION 4. カレンダー表示
+//   月ごとのカレンダーに入力状況を表示し、日をタップして修正へ移動できます。
+// ==========================================================================
+
+function changeHistoryCalendarMonth(offset) {
+    const base=historyCalendarMonth||new Date(new Date().getFullYear(),new Date().getMonth(),1);
+    historyCalendarMonth=new Date(base.getFullYear(),base.getMonth()+offset,1);
+    renderHistoryMonthCalendar();
+  }
+
+function renderHistoryMonthCalendar() {
+    const grid=document.getElementById('historyCalendarGrid'),title=document.getElementById('historyCalendarTitle');
+    if(!grid||!title)return;
+    const base=historyCalendarMonth||new Date(new Date().getFullYear(),new Date().getMonth(),1);
+    title.textContent=base.getFullYear()+'年'+(base.getMonth()+1)+'月';
+    const first=new Date(base.getFullYear(),base.getMonth(),1),last=new Date(base.getFullYear(),base.getMonth()+1,0);
+    const firstWeekday=new Date(first.getTime());
+    while(firstWeekday.getDay()===0||firstWeekday.getDay()===6)firstWeekday.setDate(firstWeekday.getDate()+1);
+    const startOffset=Math.max(0,firstWeekday.getDay()-1),cells=[];
+    const statusMap={};myDailyCheckins.forEach(item=>statusMap[item.dateKey]=item.status);
+    const aiByWeek={};
+    weeklyEntryOptions.forEach(item=>{if(item&&item.weekKey)aiByWeek[item.weekKey]=Boolean(item.completed);});
+    const today=new Date(),todayKey=historyWeekKey(new Date(today.getFullYear(),today.getMonth(),today.getDate()));
+    for(let i=0;i<startOffset;i++)cells.push('<span class="history-calendar-day is-out"></span>');
+    for(let day=1;day<=last.getDate();day++){
+      const date=new Date(base.getFullYear(),base.getMonth(),day),weekday=date.getDay();
+      if(weekday===0||weekday===6)continue;
+      const dateKey=historyWeekKey(date),weekKey=mondayKeyForDate(date);
+      const editable=weeklyEntryOptions.some(item=>item.weekKey===weekKey);
+      const status=statusMap[dateKey]||'';
+      // 2026-11-10：祝日は入力しなくても「祝」（未にしない）。有休（休暇・非稼働）は「休」
+      const holiday=typeof jpHolidayName_==='function'?jpHolidayName_(dateKey):'';
+      const submitted=Boolean(status)||Boolean(holiday);
+      const classes=['history-calendar-day',dateKey===todayKey?'is-today':'',editable?'is-editable':'',submitted?'is-submitted':'',!submitted&&editable?'is-missed':'',holiday&&!status?'is-holiday':''].filter(Boolean).join(' ');
+      const mark=holiday&&!status?'祝':status==='休暇・非稼働'?'休':submitted?'済':editable?'未':'';
+      const tag=weekKey===historyWeekKey(getRelativeMonday(0))&&weekday===1?'今週':weekKey===historyWeekKey(getRelativeMonday(-1))&&weekday===1?'先週':'';
+      const actionState=weekday===1&&editable?(aiByWeek[weekKey]?'打ち手済':'打ち手未'):'';
+      cells.push('<button type="button" class="'+classes+'" '+(editable?'onclick="editHistoryDate(\''+dateKey+'\')"' : 'disabled')+'>'
+        + '<span>'+day+'</span>'
+        + (mark?'<span class="calendar-state">'+mark+'</span>':'')
+        + (tag?'<span class="calendar-week-tag">'+tag+'</span>':'')
+        + (actionState?'<span class="calendar-ai-state '+(actionState==='打ち手済'?'is-complete':'is-pending')+'">'+actionState+'</span>':'')
+        + '</button>');
+    }
+    grid.innerHTML=cells.join('');
+  }
+
+// ==========================================================================
+// ■SECTION 5. 週報の履歴カード
+//   週ごとのカード(createHistoryCard)と、開いたときの詳細（帯同・勉強会・打合せ・インバウンドSAL）。
+// ==========================================================================
+
+function escapeMultiline(value) {
+    return escapeHtml(value).replace(/\n/g, '<br>');
+  }
+
+function createHistoryCard(report, index) {
+    const counts = report.counts || {};
+    const sections = createHistorySections(report);
+    const calendar = report.calendarActivities || {};
+    const hasDetails = (report.items && report.items.length > 0) || Boolean(report.issues) || Boolean((calendar.details || []).length) || Boolean((calendar.otherTags || []).length);
+    const isOpen = index === 0 && hasDetails;
+    const dateParts = getHistoryDateParts(report);
+    const cardMain = `
+      <div class="history-date-badge"><span class="history-date-month">${escapeHtml(dateParts.month)}月</span><span class="history-date-day">${escapeHtml(dateParts.day)}</span></div>
+      <div class="history-card-main">
+        <div class="history-week-row"><span class="history-week">${escapeHtml(shortHistoryWeekLabel(report.weekLabel))}</span><span class="history-status"><i class="fa-solid fa-check"></i> 提出済み</span></div>
+        <div class="history-submitted">${escapeHtml(report.submittedAtText)} に送信</div>
+        <div class="history-counts">
+          <span class="history-chip">帯同 <strong>${counts.taido || 0}</strong></span>
+          <span class="history-chip">SAL <strong>${counts.sal || 0}</strong></span>
+          <span class="history-chip">勉強会 <strong>${counts.study || 0}</strong></span>
+        </div>
+      </div>`;
+    const editAction = `<div class="history-card-edit"><button type="button" class="history-card-edit-btn" onclick="editHistoryWeek('${escapeHtml(report.weekKey || '')}')"><i class="fa-solid fa-pen"></i> この週を修正する</button></div>`;
+    if (!hasDetails) {
+      return `
+        <article class="history-card">
+          <div class="history-card-toggle history-card-static">${cardMain}<span></span></div>
+          <div class="history-zero-state"><i class="fa-solid fa-circle-check"></i><span>この週は対象となる活動予定がありませんでした。</span></div>
+          ${editAction}
+        </article>`;
+    }
+    return `
+      <article class="history-card${isOpen ? ' open' : ''}">
+        <button type="button" class="history-card-toggle" onclick="toggleHistoryCard(this)" aria-expanded="${isOpen ? 'true' : 'false'}">
+          ${cardMain}
+          <i class="fa-solid fa-chevron-down history-chevron"></i>
+        </button>
+        <div class="history-card-body">${sections}${editAction}</div>
+      </article>`;
+  }
+
+function getHistoryDateParts(report) {
+    const keyMatch = String(report.weekKey || '').match(/^\d{4}-(\d{2})-(\d{2})$/);
+    if (keyMatch) return {month: String(Number(keyMatch[1])), day: String(Number(keyMatch[2]))};
+    const labelMatch = String(report.weekLabel || '').match(/(\d{1,2})月(\d{1,2})日/);
+    return labelMatch ? {month: labelMatch[1], day: labelMatch[2]} : {month: '―', day: '―'};
+  }
+
+function shortHistoryWeekLabel(label) {
+    return String(label || '').replace(/^\d{4}年/, '');
+  }
+
+function createHistorySections(report) {
+    const items = report.items || [];
+    const taido = items.filter(item => item.type === '今週の帯同');
+    const studies = items.filter(item => item.type === '今週の勉強会');
+    const meetings = items.filter(item => item.type === '今週の打合せ');
+    const nextAction = items.find(item => item.type === '来週の打ち手');
+    const calendar = report.calendarActivities || {details:[], otherTags:[]};
+    const sections = [];
+    const weekContext = historyWeekContextLabel(report.weekKey);
+    const workweekLabel = formatReportWorkweekLabel(report.weekKey);
+    if (taido.length) {
+      const entries = taido.map(item => {
+        const status = item.salStatus || (item.salFlag ? 'AE商談の日程調整済み' : 'SAL進捗登録なし');
+        const confirmed = status === 'AE商談の日程調整済み';
+        const icon = confirmed ? 'fa-circle-check' : status === 'AE商談の日程調整中' ? 'fa-clock' : 'fa-minus';
+        return '<div class="history-entry"><div class="history-entry-title">'
+          + '<span class="history-entry-date">' + escapeHtml(item.dateText || '―') + '</span><span>' + escapeHtml(item.scheduleName) + '</span></div>'
+          + '<span class="history-sal-badge ' + (confirmed ? 'is-sal' : 'is-none') + '"><i class="fa-solid ' + icon + '"></i>'
+          + escapeHtml(status) + '</span></div>';
+      }).join('');
+      sections.push(createHistorySection(workweekLabel + 'の【帯同】結果' + weekContext, entries, 'fa-person-walking'));
+    }
+    if (studies.length) {
+      const entries = studies.map(item => {
+        let entry = '<div class="history-entry"><div class="history-entry-title">'
+          + '<span class="history-entry-date">' + escapeHtml(item.dateText || '―') + '</span><span>' + escapeHtml(item.scheduleName) + '</span></div>'
+          + '<div class="history-detail-row"><span class="history-detail-label">帯同提案：</span>' + escapeHtml(item.dashinStatus || '未回答') + '</div>'
+          + '<div class="history-detail-row"><span class="history-detail-label">合意状況：</span>' + escapeHtml(item.agreementStatus || '―') + '</div>';
+        if (item.participants) entry += '<div class="history-detail-row"><span class="history-detail-label">参加者：</span>' + escapeHtml(item.participants) + '</div>';
+        if (item.studyContent) entry += '<div class="history-detail-row mt-2"><span class="history-detail-label">勉強会内容</span><br>' + escapeMultiline(item.studyContent) + '</div>';
+        return entry + '</div>';
+      }).join('');
+      sections.push(createHistorySection('今週の勉強会', entries, 'fa-book-open'));
+    }
+    if (meetings.length) {
+      const entries = meetings.map(item => {
+        let entry = '<div class="history-entry"><div class="history-entry-title">'
+          + '<span class="history-entry-date">' + escapeHtml(item.dateText || '―') + '</span><span>' + escapeHtml(item.scheduleName) + '</span></div>'
+          + '<div class="history-detail-row"><span class="history-detail-label">帯同提案：</span>' + escapeHtml(item.dashinStatus || '未回答') + '</div>'
+          + '<div class="history-detail-row"><span class="history-detail-label">合意状況：</span>' + escapeHtml(item.agreementStatus || '―') + '</div>';
+        if (item.meetingContent) entry += '<div class="history-detail-row mt-2"><span class="history-detail-label">打合せ内容</span><br>' + escapeMultiline(item.meetingContent) + '</div>';
+        if (item.tools) entry += '<div class="history-detail-row"><span class="history-detail-label">利用ツール：</span>' + escapeHtml(item.tools) + '</div>';
+        return entry + '</div>';
+      }).join('');
+      sections.push(createHistorySection('過去形式：今週の打合せ', entries, 'fa-comments'));
+    }
+    if ((calendar.details || []).length || (calendar.otherTags || []).length) {
+      const details = (calendar.details || []).map(item => `<div class="calendar-activity-item"><span class="calendar-activity-type">${escapeHtml(item.type || '活動')}</span><span class="calendar-activity-name">${escapeHtml([item.dateText, item.timeText, item.scheduleName].filter(Boolean).join(' '))}</span></div>`).join('');
+      const tags = (calendar.otherTags || []).map(item => `<span class="calendar-tag-chip">【${escapeHtml(item.tag)}】${Number(item.count) || 0}件</span>`).join('');
+      const content = `<div class="calendar-activity-list">${details}</div>${tags ? `<div class="history-detail-row mt-2"><span class="history-detail-label">その他の予定（件数のみ）</span><div class="calendar-tag-counts mt-2">${tags}</div></div>` : ''}`;
+      sections.push(createHistorySection('Googleカレンダーの活動実績', content, 'fa-calendar-days'));
+    }
+    if (nextAction && nextAction.actionReviewStatus) {
+      const reviewHtml = '<div class="history-entry">' +
+        (nextAction.reviewTargetAction ? '<div class="history-detail-row"><span class="history-detail-label">今週の打ち手</span>' + escapeMultiline(nextAction.reviewTargetAction) + '</div>' : '') +
+        '<div class="history-detail-row"><span class="history-detail-label">実施状況</span>' + escapeHtml(nextAction.actionReviewStatus) + '</div>' +
+        (nextAction.actionReviewReason ? '<div class="history-detail-row"><span class="history-detail-label">理由</span>' + escapeMultiline(nextAction.actionReviewReason) + '</div>' : '') +
+        '</div>';
+      sections.push(createHistorySection('今週の打ち手の実施状況', reviewHtml, 'fa-rotate-left'));
+    }
+    if (nextAction && nextAction.nextAction) {
+      sections.push(createHistorySection('来週の打ち手', '<div class="history-entry">' + escapeMultiline(nextAction.nextAction) + '</div>', 'fa-bullseye'));
+    }
+    if (report.issues) sections.push(createHistorySection('JMへの共有・相談事項', '<div class="history-entry">' + escapeMultiline(report.issues) + '</div>', 'fa-message'));
+    return sections.join('');
+  }
+
+function createHistorySection(title, content, iconClass) {
+    return `<section class="history-section"><div class="history-section-title"><span class="history-section-icon"><i class="fa-solid ${iconClass}"></i></span>${escapeHtml(title)}</div>${content}</section>`;
+  }
+
+function toggleHistoryCard(button) {
+    const card = button.closest('.history-card');
+    const isOpen = card.classList.toggle('open');
+    button.setAttribute('aria-expanded', isOpen ? 'true' : 'false');
+  }
+
+function createPreviewHistory() {
+    return {
+      user: {name: currentUserName || 'プレビュー ユーザー', teamKey:'chigin', channelName:'地銀'},
+      summary: {taido:5, sal:2, mtg:0, study:3, future:2, salRate:40, activityTags:{companyReview:4,travel:8,meal:1,exhibitionSeminar:2,meeting:7}},   
+      comparison: {
+        currentWeek:{taido:1,sal:0,mtg:0,study:1,future:1,salRate:0},
+        previousWeek:{taido:2,sal:1,mtg:0,study:1,future:1,salRate:50},
+        currentMonth:{taido:5,sal:2,mtg:0,study:3,future:2,salRate:40},
+        previousMonth:{taido:4,sal:1,mtg:0,study:2,future:2,salRate:25}
+      },
+      period: {
+        quarterLabel:'2026年7月〜9月', currentWeekKey:'2026-07-20', previousWeekKey:'2026-07-13',
+        currentMonthKey:'2026-07', previousMonthKey:'2026-06',
+        months:[{key:'2026-07',label:'2026年7月'}],
+        compareMonths:[{key:'2026-06',label:'2026年6月'},{key:'2026-07',label:'2026年7月'}],
+        weeks:[{key:'2026-07-20',label:'7/20の週'},{key:'2026-07-13',label:'7/13の週'},{key:'2026-07-06',label:'7/6の週'}]
+      },
+      actionPlan: {
+        available:true,
+        sourceTitle:'2026年7月15日｜地域金融事業船団 week 2 MTG',
+        tabTitle:'Natsumi Oshidani',
+        docUpdatedAtText:'2026年7月28日 09:00',
+        text:'業績（実績／着地見込）\n現状実績（前月単月）\n帯同訪問：実績18件／目標20件\nSAL：実績12件／目標15件\n\n今期の進め方\n・重点パートナーとの帯同機会を週5件創出する\n\nGap\n・SAL転換率の改善\n\n打ち手\n・対象エリアと業種を明確にして共同提案する'
+      },
+      pendingSalCases:[{
+        activityId:'preview-pending-1', responseId:'preview-response', submittedAtText:'7月24日 17:42', dateText:'7/21',
+        scheduleName:'【帯同】〇〇銀行 △△支店', status:'AE商談の日程調整中'
+      }],
+      reports: [{
+        weekKey:'2026-07-20', monthKey:'2026-07', weekLabel:'2026年7月20日の週', submittedAtText:'7月24日 17:42',
+        counts:{taido:1,sal:0,mtg:0,study:1,future:1}, issues:'来週の提案資料について相談したいです。',
+        calendarActivities:{
+          details:[
+            {type:'帯同',dateText:'7/21',timeText:'10:00',scheduleName:'【帯同】〇〇銀行 △△支店'},
+            {type:'勉強会',dateText:'7/22',timeText:'14:00',scheduleName:'【勉強会】BPaaS基礎研修'},
+            {type:'打合せ',dateText:'7/23',timeText:'16:00',scheduleName:'【打合せ】来週提案の作戦会議'}
+          ],
+          otherTags:[{tag:'1on1',count:2},{tag:'部会',count:1}]
+        },
+        items:[
+          {type:'今週の帯同',dateText:'7/21',scheduleName:'【帯同】〇〇銀行 △△支店',salFlag:false,salStatus:'AE商談の日程調整中',activityId:'preview-pending-1'},
+          {type:'今週の勉強会',dateText:'7/22',scheduleName:'【勉強会】BPaaS基礎研修',dashinStatus:'提案した',agreementStatus:'実施方針には合意',participants:'〇〇部 △△様、ほか5名',studyContent:'【勉強会テーマ】BPaaSの基礎理解\n【内容詳細】業務改善への活用を解説\n【振り返り】個別部門へのヒアリングが必要'},
+        ]
+      }], legacyNotice:''
+    };
+  }
+
+// ==========================================================================
+// ■SECTION 6. SAL進捗を修正
+//   SAL案件の一覧。状態を変え、終了なら終了理由を選んで「更新」（updateSalProgress）。停滞日数はサーバーが数えた staleDays を使います。
+// ==========================================================================
+
+// みずほ：日程調整済みにするときのSALランク（A/B/C）とAの理由の入力欄（js_input の MIZUHO_OPTIONS.salRank と同じ）
+function mzRankPanelHtml(item) {
+  const rank = String(item.salRank || '');
+  const show = item.status === 'AE商談の日程調整済み';
+  return '<div class="mz-my-rank mt-2" style="' + (show ? '' : 'display:none;') + 'padding:10px;border-radius:8px;background:#f8faff;border:1px solid #c7d2fe;">' +
+    '<label class="form-label" style="color:#3730a3;font-size:0.75rem;">SALランク（推進側） <span class="text-danger">*</span></label>' +
+    '<select class="form-select mz-my-rank-select mb-2" style="font-size:0.85rem;" onchange="handleMzRankChange(this)">' +
+      '<option value="">選択してください</option>' + ['A', 'B', 'C'].map(v => '<option value="' + v + '"' + (rank === v ? ' selected' : '') + '>' + v + '</option>').join('') +
+    '</select>' +
+    '<textarea class="form-control mz-my-rank-a" rows="2" placeholder="ランクAの理由（必須）" style="font-size:0.85rem;' + (rank === 'A' ? '' : 'display:none;') + '">' + escapeHtml(item.salRankAReason || '') + '</textarea>' +
+  '</div>';
+}
+function handleMzRankChange(select) {
+  const panel = select.closest('.mz-my-rank');
+  const reason = panel ? panel.querySelector('.mz-my-rank-a') : null;
+  if (reason) reason.style.display = select.value === 'A' ? '' : 'none';
+  panel.classList.remove('is-invalid-custom');
+}
+
+// ==========================================================================
+// 2026-11-13：先方都合で待つSAL（追客予定日・待機メモ）。入力画面（js_input）と同じ考え方
+//   日程調整中のまま「追客予定日」を付けると、前日まで「待機中」（停滞アラート・AIの指摘の対象外）、予定日〜2日後は「追客日」、3日過ぎると「停滞」。
+//   予定日は今日〜半年先、待機メモは必須。判定はサーバー（server_main の salStateOf_）が返す salState を使う。
+// ==========================================================================
+const MY_RESUME_MAX_DAYS = 183;
+function myDateKey_(d) { return d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0'); }
+function myShortDate_(key) { const m = String(key || '').match(/^\d{4}-(\d{2})-(\d{2})$/); return m ? Number(m[1]) + '/' + Number(m[2]) : ''; }
+function myResumeLimits_() {
+  const t = new Date();
+  const today = new Date(t.getFullYear(), t.getMonth(), t.getDate());
+  return { min: myDateKey_(today), max: myDateKey_(new Date(today.getTime() + MY_RESUME_MAX_DAYS * 86400000)) };
+}
+
+function salStateBadgeHtml(item) {
+  if (item.status !== 'AE商談の日程調整中') return '';
+  const box = (bg, border, color, text) => '<div class="mt-2 p-1 rounded text-center fw-bold" style="background:' + bg + '; border:1px solid ' + border + '; font-size:0.75rem; color:' + color + ';">' + text + '</div>';
+  const state = item.salState !== undefined ? item.salState : (Number(item.staleDays) >= 3 ? 'stale' : '');
+  if (state === 'waiting') return box('#eff6ff', '#bfdbfe', '#1d4ed8', '⏸ ' + escapeHtml(myShortDate_(item.salResumeDate)) + 'まで待機中（先方都合）' + (item.salWaitMemo ? '<div class="fw-normal">' + escapeHtml(item.salWaitMemo) + '</div>' : ''));
+  if (state === 'due') return box('#fffbeb', '#fde68a', '#b45309', '📅 ' + escapeHtml(myShortDate_(item.salResumeDate)) + 'が追客予定日です（追客してください）');
+  if (state === 'stale') return box('#fef2f2', '#fecaca', '#be123c', item.salResumeDate
+    ? '⚠️ 追客予定日（' + escapeHtml(myShortDate_(item.salResumeDate)) + '）から' + Number(item.staleDays) + '日経過（要確認）'
+    : '⚠️ 3日以上停滞中（要確認）' + escapeHtml('（' + Number(item.staleDays) + '日）'));
+  return '';
+}
+
+function myResumePanelHtml(item) {
+  const lim = myResumeLimits_();
+  const has = Boolean(item.salResumeDate);
+  const show = item.status === 'AE商談の日程調整中';
+  return '<div class="my-resume-panel mt-2" style="' + (show ? '' : 'display:none;') + 'padding:10px;border-radius:8px;background:#eff6ff;border:1px solid #bfdbfe;">'
+    + '<label style="display:flex;align-items:center;gap:6px;font-size:.8rem;font-weight:800;color:#1e40af;margin:0;cursor:pointer;"><input type="checkbox" class="my-resume-check"' + (has ? ' checked' : '') + ' onchange="toggleMyResume(this)"> ⏸ AE商談調整が延期になった場合</label>'
+    // 設定済みの案件は畳んでおく（上のバッジで予定日・メモが見えるため）。変えるときだけ開く
+    + (has ? '<button type="button" class="my-resume-edit" style="margin-top:6px;border:0;background:none;color:#1d4ed8;font-size:.75rem;font-weight:700;padding:0;text-decoration:underline;" onclick="this.nextElementSibling.style.display=\'\';this.remove();">予定日・メモを変える</button>' : '')
+    + '<div class="my-resume-body" style="display:none;margin-top:8px;">'
+    // 2026-11-13：「二週間」などのボタンはなくした（日付は直接選ぶ）
+    + '<label class="form-label mb-1" style="font-size:.75rem;color:#1e40af;">追客予定日 <span class="text-danger">*</span></label>'
+    + '<input type="date" class="form-control my-resume-date" style="font-size:.85rem;"' + (has ? ' data-saved="' + escapeHtml(item.salResumeDate) + '" value="' + escapeHtml(item.salResumeDate) + '"' : ' min="' + lim.min + '"') + ' max="' + lim.max + '">'
+    + '<label class="form-label mb-1 mt-2" style="font-size:.75rem;color:#1e40af;">待機メモ（先方の事情など） <span class="text-danger">*</span></label>'
+    + '<input type="text" class="form-control my-wait-memo" maxlength="500" style="font-size:.85rem;" placeholder="例：12月の決算後に検討したいとのこと" value="' + escapeHtml(item.salWaitMemo || '') + '">'
+    + '<div style="margin-top:6px;font-size:.7rem;color:#64748b;">追客予定日までは停滞アラートとAIの指摘の対象外です（予定日から3日過ぎると停滞）。設定したら「更新」を押してください。</div>'
+    + '</div></div>';
+}
+
+function toggleMyResume(cb) {
+  const panel = cb.closest('.my-resume-panel');
+  const body = panel ? panel.querySelector('.my-resume-body') : null;
+  if (body) body.style.display = cb.checked ? '' : 'none';
+  const edit = panel ? panel.querySelector('.my-resume-edit') : null;
+  if (edit) edit.remove();
+  if (!cb.checked && panel) {   // チェックを外して「更新」すると、待機をやめて今まで通りの日程調整中に戻る
+    const note = panel.querySelector('.my-resume-off-note');
+    if (!note) panel.insertAdjacentHTML('beforeend', '<div class="my-resume-off-note" style="margin-top:6px;font-size:.72rem;color:#b45309;">「更新」を押すと、待機をやめて通常の日程調整中に戻ります</div>');
+  } else if (panel) {
+    const note = panel.querySelector('.my-resume-off-note'); if (note) note.remove();
+  }
+}
+
+function setMyResumeQuick(button, kind) {
+  const panel = button.closest('.my-resume-panel');
+  const input = panel ? panel.querySelector('.my-resume-date') : null;
+  if (!input) return;
+  const t = new Date();
+  const d = kind === '2w' ? new Date(t.getFullYear(), t.getMonth(), t.getDate() + 14)
+    : kind === '1m' ? new Date(t.getFullYear(), t.getMonth() + 1, t.getDate())
+    : new Date(t.getFullYear(), t.getMonth(), t.getDate() + (8 - (t.getDay() || 7)));   // 2026-11-13：来週初＝次の月曜日
+  input.value = myDateKey_(d);
+  input.classList.remove('is-invalid-custom');
+  const memo = panel.querySelector('.my-wait-memo');
+  if (memo && !memo.value.trim()) memo.focus();
+}
+
+// ==========================================================================
+// 2026-11-17：インバウンドSAL（「インバウンド」の絞り込みでだけ出る）
+//   登録した時点で日程調整済み＝SALとして数えている。ふだんは何もしなくてよいので、「更新」ボタンは出さない。
+//   キャンセルになったときだけ「キャンセルにする」→ 理由（自由記述）→「キャンセルを確定」。キャンセルしたものは「日程調整済みに戻す」で戻せる。
+//   中では、隠した選択欄に値を入れて updateSalCase を使う（保存の仕組みはほかの案件と同じ）
+// ==========================================================================
+// 2026-11-17：インバウンドの一覧は、今Qの分を上・前のQ以前を下に（どちらも新しい日付順）。ほかの絞り込みでは並び順を変えない
+function inboundQuarterStart_() { return (myReportPeriod && myReportPeriod.quarterStartKey) || ''; }
+function inboundSorted(list) {
+  if (salCaseTypeFilter !== 'inbound') return list;
+  return list.slice().sort((a, b) => String(b.dateKey || '').localeCompare(String(a.dateKey || '')));
+}
+function inboundDivider(item, index, list) {
+  if (salCaseTypeFilter !== 'inbound') return '';
+  const qStart = inboundQuarterStart_();
+  const isOld = item => qStart && item.dateKey && item.dateKey < qStart;
+  const head = (text, sub) => '<div style="margin:' + (index ? '14px' : '2px') + ' 2px 6px;font-size:.8rem;font-weight:800;color:#334155;">' + text + (sub ? '<span style="font-weight:600;color:#64748b;margin-left:6px;">' + sub + '</span>' : '') + '</div>';
+  if (index === 0 && !isOld(item)) return head('今Q', '');
+  if (isOld(item) && (index === 0 || !isOld(list[index - 1]))) return head('前のQ以前', 'マイデータ前Qの数字に反映されます');
+  return '';
+}
+
+function isInboundItem(item) { return String((item && item.scheduleName) || '').includes('【インバウンドSAL'); }
+
+function inboundEditHtml(item, options) {
+  const canceled = item.status === 'インバウンドSALキャンセル';
+  const hidden = '<select class="sal-status-select" style="display:none;" aria-hidden="true">' + options(item.status, item.scheduleName) + '</select>';
+  if (canceled) {
+    return '<div class="pending-sal-edit mt-2" style="display:flex;flex-wrap:wrap;gap:8px;align-items:center;">' + hidden +
+      '<span style="font-size:.8rem;color:#be123c;font-weight:700;">キャンセル済み（SAL数に入っていません）</span>' +
+      '<button type="button" class="pending-sal-save" style="margin-left:auto;" onclick="restoreInboundSal(this)"><i class="fa-solid fa-rotate-left"></i> 日程調整済みに戻す</button>' +
+    '</div>';
+  }
+  return '<div class="pending-sal-edit mt-2" style="display:flex;flex-wrap:wrap;gap:8px;align-items:center;">' + hidden +
+    '<span style="font-size:.8rem;color:#047857;font-weight:700;"><i class="fa-solid fa-circle-check"></i> SALとして数えています（このままでOK）</span>' +
+    '<button type="button" class="inbound-cancel-open" style="margin-left:auto;border:1px solid #fecaca;background:#fff;color:#be123c;border-radius:10px;padding:6px 12px;font-size:.8rem;font-weight:700;" onclick="openInboundCancel(this)">キャンセルになった場合</button>' +
+    '<button type="button" class="pending-sal-save inbound-cancel-confirm" style="display:none;margin-left:auto;background:#be123c;" onclick="updateSalCase(this)"><i class="fa-solid fa-ban"></i> キャンセルを確定（SAL数から外す）</button>' +
+  '</div>';
+}
+
+function openInboundCancel(button) {
+  const card = button.closest('.pending-sal-card');
+  const select = card ? card.querySelector('.sal-status-select') : null;
+  if (!select) return;
+  select.value = 'インバウンドSALキャンセル';
+  handlePendingSalStatusChange(select);   // 理由の欄（自由記述）を出す
+  button.style.display = 'none';
+  const confirmBtn = card.querySelector('.inbound-cancel-confirm');
+  if (confirmBtn) confirmBtn.style.display = '';
+  const other = card.querySelector('.sal-lost-reason-other');
+  if (other) other.focus();
+}
+
+function restoreInboundSal(button) {
+  const card = button.closest('.pending-sal-card');
+  const select = card ? card.querySelector('.sal-status-select') : null;
+  if (!select) return;
+  select.value = 'AE商談の日程調整済み';
+  updateSalCase(button);
+}
+
+function handlePendingSalStatusChange(select) {
+  const card = select.closest('.pending-sal-card');
+  if (!card) return;
+  const resume = card.querySelector('.my-resume-panel');   // 2026-11-13：日程調整中のときだけ「先方都合で延ばす」
+  if (resume) resume.style.display = select.value === 'AE商談の日程調整中' ? '' : 'none';
+  const mzRank = card.querySelector('.mz-my-rank');   // みずほだけ：日程調整済みのときにSALランクを出す
+  if (mzRank) mzRank.style.display = select.value === 'AE商談の日程調整済み' ? '' : 'none';
+  const reasonPanel = card.querySelector('.sal-lost-reason-panel');
+  if (!reasonPanel) return;
+  if (select.value === '帯同訪問にて終了' || select.value === '展示会・セミナーにて終了' || select.value === '架電にて終了' || select.value === 'インバウンドSALキャンセル') {
+    reasonPanel.style.display = 'block';
+    const rs = reasonPanel.querySelector('.sal-lost-reason-select');   // 2026-11-17：インバウンドは理由を自由記述だけにしている
+    if (rs && rs.value === 'その他' && typeof handleSalLostReasonSelect === 'function') handleSalLostReasonSelect(rs);
+  } else {
+    reasonPanel.style.display = 'none';
+    reasonPanel.classList.remove('is-invalid-custom');
+    const reasonSelect = reasonPanel.querySelector('.sal-lost-reason-select');
+    if (reasonSelect && reasonSelect.querySelector('option[value=""]')) reasonSelect.value = '';   // インバウンドの「その他」だけの選択欄は空にしない
+    const reasonOther = reasonPanel.querySelector('.sal-lost-reason-other');
+    if (reasonOther) {
+      reasonOther.style.display = 'none';
+      reasonOther.value = '';
+    }
+  }
+}
+
+let salCaseTypeFilter = 'all';
+
+function setSalCaseTypeFilter(type) {
+  // 2026-11-17：インバウンドSALは「日程調整中」が無い（登録した時点で日程調整済み）ので、選んだら「全ステータス」に切り替えて、調整済み・キャンセルを並べる
+  if (type === 'inbound') salCaseFilter = 'all';
+  else if (salCaseTypeFilter === 'inbound' && salCaseFilter === 'all') salCaseFilter = 'pending';   // ほかに戻したら、いつもの「日程調整中」に
+  salCaseTypeFilter = type;
+  renderPendingSalCases(pendingSalCases);
+}
+
+function renderPendingSalCases(cases) {
+  const panel = document.getElementById('pendingSalPanel');
+  if (!panel) return;
+  const allCases = Array.isArray(cases) ? cases : [];
+  
+  const filtered = allCases.filter(item => {
+    // 1. 活動種別（帯同・展示会・架電）による絞り込み
+    let typeMatch = false;
+    const sName = item.scheduleName || '';
+    if (salCaseTypeFilter === 'all') {
+      typeMatch = !sName.includes('【インバウンドSAL');   // 2026-11-17：インバウンドSALは「インバウンド」を選んだときだけ出す（ふだんは件数が少ないので出さない）
+    } else if (salCaseTypeFilter === 'taido') {
+      typeMatch = sName.includes('【帯同');
+    } else if (salCaseTypeFilter === 'exhibition') {
+      typeMatch = sName.includes('【展示会') || sName.includes('【セミナー');
+    } else if (salCaseTypeFilter === 'call') {
+      typeMatch = sName.includes('【IS架電') || sName.includes('【架電');
+    } else if (salCaseTypeFilter === 'inbound') {   // 2026-11-17：直近1年分。今Qの分を上に、それより前は「前のQ以前」として下に分けて出す（下の inboundDivider）
+      typeMatch = sName.includes('【インバウンドSAL');
+    }
+    if (!typeMatch) return false;
+
+
+    // 2. ステータス（日程調整中など）による絞り込み
+    if (salCaseFilter === 'all') return true;
+    if (salCaseFilter === 'pending') return item.status === 'AE商談の日程調整中';
+    if (salCaseFilter === 'confirmed') return item.status === 'AE商談の日程調整済み';
+    if (salCaseFilter === 'closed') return item.status === '帯同訪問にて終了' || item.status === '展示会・セミナーにて終了' || item.status === '架電にて終了' || item.status === 'インバウンドSALキャンセル';
+    
+    return false;
+  });
+  
+  const pendingCount = allCases.filter(item => item.status === 'AE商談の日程調整中').length;
+  
+  const options = (current, scheduleName) => {
+    // 2026-11-17：インバウンドSALは「日程調整済み」か「キャンセル」だけ（入力するのは日程調整済みになった時点のため）
+    if (String(scheduleName || '').includes('【インバウンドSAL')) {
+      return [['AE商談の日程調整済み', 'AE商談の日程調整済み（SALとして数える）'], ['インバウンドSALキャンセル', 'キャンセル（SAL数から外す）']]
+        .map(o => `<option value="${o[0]}" ${current === o[0] ? 'selected' : ''}>${o[1]}</option>`).join('');
+    }
+    const isExhibition = scheduleName && (scheduleName.includes('【展示会') || scheduleName.includes('【セミナー'));
+    const isCall = scheduleName && (scheduleName.includes('【IS架電') || scheduleName.includes('【架電'));
+    const closedText = isExhibition ? '展示会・セミナーにて終了' : isCall ? '架電にて終了' : '帯同訪問にて終了';
+    return ['AE商談の日程調整中', 'AE商談の日程調整済み', closedText]
+      .map(value => `<option value="${value}" ${current === value ? 'selected' : ''}>${value}</option>`)
+      .join('');
+  };
+
+
+  // 2026-11-11：みずほチーム（チャネルキー mizuho）の帯同は、MPBを見送った理由を足す。日程調整済みにするときはSALランクを選ぶ
+  const isMizuho = String((myReportUser && myReportUser.teamKey) || '').toLowerCase() === 'mizuho';
+  const getLostReasonOptionsHtml = (isCall, isTaido) => `
+    <option value="">選択してください</option>
+    ${isCall ? '<option value="不出">不出</option>' : ''}
+    ${''/* 2026-11-17：みずほのMPBの2つの理由は足さない（BANT＋Fitの「機能（Fit）」にそろえた） */}
+    <option value="合意後の日程調整やフォローが遅れた／漏れた">合意後の日程調整やフォローが遅れた／漏れた</option>
+    <option value="決裁者・キーパーソン不在のまま合意していた">決裁者・キーパーソン不在のまま合意していた</option>
+    <option value="顧客の多忙・繁忙期で先延ばしになった">顧客の多忙・繁忙期で先延ばしになった</option>
+    <option value="もともと温度感の低い「前向きな相槌」レベルだった（社交辞令的なYES）">もともと温度感の低い「前向きな相槌」レベルだった（社交辞令的なYES）</option>
+    <option value="その他">その他（必須：自由記述）</option>
+  `;
+    
+  panel.innerHTML = `
+    <div class="sal-management-head"><span class="pending-sal-icon"><i class="fa-solid fa-arrows-rotate"></i></span><div><h4>SAL進捗を修正</h4><p>最新状態が集計へ反映されます。更新後も何度でも修正できます。</p></div></div>
+    
+    <div class="sal-filter-row" style="margin-bottom: 8px;">
+      <button type="button" class="sal-filter-btn ${salCaseTypeFilter === 'all' ? 'active' : ''}" onclick="setSalCaseTypeFilter('all')">すべて</button>
+      <button type="button" class="sal-filter-btn ${salCaseTypeFilter === 'taido' ? 'active' : ''}" onclick="setSalCaseTypeFilter('taido')">帯同</button>
+      <button type="button" class="sal-filter-btn ${salCaseTypeFilter === 'exhibition' ? 'active' : ''}" onclick="setSalCaseTypeFilter('exhibition')">展示会・セミナー</button>
+      <button type="button" class="sal-filter-btn ${salCaseTypeFilter === 'call' ? 'active' : ''}" onclick="setSalCaseTypeFilter('call')">架電</button>
+      <button type="button" class="sal-filter-btn ${salCaseTypeFilter === 'inbound' ? 'active' : ''}" onclick="setSalCaseTypeFilter('inbound')">インバウンド</button>
+    </div>
+    
+    <div class="sal-filter-row">
+      <button type="button" class="sal-filter-btn ${salCaseFilter === 'pending' ? 'active' : ''}" onclick="setSalCaseFilter('pending')">日程調整中 ${pendingCount}</button>
+      <button type="button" class="sal-filter-btn ${salCaseFilter === 'confirmed' ? 'active' : ''}" onclick="setSalCaseFilter('confirmed')">日程調整済み</button>
+      <button type="button" class="sal-filter-btn ${salCaseFilter === 'closed' ? 'active' : ''}" onclick="setSalCaseFilter('closed')">終了</button>
+      <button type="button" class="sal-filter-btn ${salCaseFilter === 'all' ? 'active' : ''}" onclick="setSalCaseFilter('all')">全ステータス</button>
+    </div>
+
+
+    ${salCaseTypeFilter === 'inbound' ? '<p style="font-size:.75rem;color:#64748b;margin:4px 2px 8px;">キャンセルになったときだけ使います。</p>' : ''}
+    <div class="pending-sal-list">${filtered.length ? inboundSorted(filtered).map((item, index, list) => {
+      const cls = item.status === 'AE商談の日程調整中' ? 'is-pending' : item.status === 'AE商談の日程調整済み' ? 'is-confirmed' : 'is-closed';
+      
+      let lostReasonHtml = '';
+      if (item.status === '帯同訪問にて終了' || item.status === '展示会・セミナーにて終了' || item.status === '架電にて終了' || item.status === 'インバウンドSALキャンセル') {
+          const reasonText = escapeHtml(item.salLostReason || '理由未選択');
+          const detailText = item.salLostReason === 'その他' && item.salLostReasonDetail ? '（' + escapeHtml(item.salLostReasonDetail) + '）' : '';
+          const isInboundCancel = item.status === 'インバウンドSALキャンセル';   // 2026-11-17：キャンセル理由は自由記述だけなので、その文だけ出す
+          lostReasonHtml = '<div class="mt-2 p-2 rounded" style="background:#fef2f2; border:1px solid #fecaca; font-size:0.75rem; color:#be123c;"><strong><i class="fa-solid fa-circle-info"></i> ' + (isInboundCancel ? 'キャンセル理由' : '終了理由') + ':</strong> ' + (isInboundCancel ? escapeHtml(item.salLostReasonDetail || '理由なし') : reasonText + detailText) + '</div>';
+      }
+
+
+      return inboundDivider(item, index, list) +   // 2026-11-17：インバウンドの「今Q」「前のQ以前」の見出し
+        '<article class="pending-sal-card ' + cls + '" data-activity-id="' + escapeHtml(item.activityId) + '">' +
+        '<div class="pending-sal-name">' + escapeHtml(item.dateText || '日付なし') + '｜' + escapeHtml(item.scheduleName || '予定名なし') + '</div>' +
+        '<div class="pending-sal-meta">' + escapeHtml(item.updatedAtText || item.submittedAtText || '') + ' 更新</div>' +
+        '<span class="pending-sal-status">' + escapeHtml(item.status || '未設定') + '</span>' +
+        salStateBadgeHtml(item) +   // 2026-11-13：停滞／追客日／待機中
+        lostReasonHtml +
+        (isMizuho && item.salRank ? '<div class="mt-2" style="font-size:0.75rem;color:#3730a3;"><span style="display:inline-block;padding:1px 8px;border-radius:999px;background:#e0e7ff;font-weight:800;">SALランク ' + escapeHtml(item.salRank) + '</span>' + (item.salRank === 'A' && item.salRankAReason ? ' ' + escapeHtml(item.salRankAReason) : '') + '</div>' : '') +
+        (isInboundItem(item) ? inboundEditHtml(item, options) :
+        '<div class="pending-sal-edit mt-2">' +
+          '<select class="sal-status-select" aria-label="SAL進捗を選択" onchange="handlePendingSalStatusChange(this)">' + options(item.status, item.scheduleName) + '</select>' +
+          '<button type="button" class="pending-sal-save" onclick="updateSalCase(this)"><i class="fa-solid fa-floppy-disk"></i> 更新</button>' +
+        '</div>') +
+        '<div class="sal-lost-reason-panel mt-2" style="display:none; padding: 10px; border-radius: 8px; background: #fff5f5; border: 1px solid #fecaca;">' +
+          '<label class="form-label" style="color: #be123c; font-size: 0.75rem;">' + (String(item.scheduleName || '').includes('【インバウンドSAL') ? 'キャンセルの理由' : '終了理由') + ' <span class="text-danger">*</span></label>' +
+          '<select class="form-select sal-lost-reason-select mb-2" style="font-size: 0.8rem;' + (String(item.scheduleName || '').includes('【インバウンドSAL') ? 'display:none;' : '') + '" onchange="handleSalLostReasonSelect(this)">' +
+            // 2026-11-17：インバウンドSALのキャンセル理由は自由記述だけ（「その他」を選んだ状態にして、選択欄は隠す）
+            (String(item.scheduleName || '').includes('【インバウンドSAL') ? '<option value="その他" selected>その他</option>' : getLostReasonOptionsHtml(item.scheduleName && (item.scheduleName.includes('【IS架電') || item.scheduleName.includes('【架電')), String(item.scheduleName || '').includes('【帯同'))) +
+          '</select>' +
+          '<input type="text" class="form-control sal-lost-reason-other" placeholder="理由を入力してください" style="display:none; font-size: 0.8rem;">' +
+        '</div>' +
+        (isMizuho && !isInboundItem(item) ? mzRankPanelHtml(item) : '') +   // 2026-11-17：インバウンドSALは入力時のランクのまま（ここでは聞かない）
+        myResumePanelHtml(item) +   // 2026-11-13：先方都合で日程調整を先に延ばす（日程調整中のときだけ）
+      '</article>';
+    }).join('') : '<div class="history-empty"><div class="history-empty-icon"><i class="fa-solid fa-circle-check"></i></div><div class="fw-bold">該当する案件はありません</div></div>'}</div>`;
+}
+
+function setSalCaseFilter(filter) { salCaseFilter = filter; renderPendingSalCases(pendingSalCases); }
+
+function updateSalCase(button) {
+    const card = button.closest('.pending-sal-card');
+    const activityId = card ? card.dataset.activityId : '';
+    const select = card ? card.querySelector('.sal-status-select') : null;
+    const nextStatus = select ? select.value : '';
+
+
+    if (!activityId || !nextStatus) {
+      openAlert('更新する案件とステータスを確認できませんでした。');
+      return;
+    }
+
+
+    let lostReason = '';
+    let lostReasonDetail = '';
+    
+    if (nextStatus === '帯同訪問にて終了' || nextStatus === '展示会・セミナーにて終了' || nextStatus === '架電にて終了' || nextStatus === 'インバウンドSALキャンセル') {
+      const reasonPanel = card.querySelector('.sal-lost-reason-panel');
+      const reasonSelect = card.querySelector('.sal-lost-reason-select');
+      
+      if (!reasonSelect || !reasonSelect.value) {
+        reasonPanel.classList.add('is-invalid-custom');
+        openAlert('終了理由を選択してください。');
+        return;
+      }
+      reasonPanel.classList.remove('is-invalid-custom');
+      lostReason = reasonSelect.value;
+      
+      if (lostReason === 'その他' || lostReason.indexOf('その他') >= 0) {
+        const reasonOther = card.querySelector('.sal-lost-reason-other');
+        if (!reasonOther || !reasonOther.value.trim()) {
+          reasonOther.classList.add('is-invalid-custom');
+          openAlert('その他の詳細理由を入力してください。');
+          return;
+        }
+        reasonOther.classList.remove('is-invalid-custom');
+        lostReasonDetail = reasonOther.value.trim();
+      }
+    }
+
+
+    // みずほ：日程調整済みにするときは SALランクが必須（Aなら理由も）
+    let salRank = '';
+    let salRankAReason = '';
+    const mzRank = card.querySelector('.mz-my-rank');
+    if (mzRank && nextStatus === 'AE商談の日程調整済み') {
+      salRank = (mzRank.querySelector('.mz-my-rank-select') || {}).value || '';
+      salRankAReason = ((mzRank.querySelector('.mz-my-rank-a') || {}).value || '').trim();
+      if (!salRank) { mzRank.classList.add('is-invalid-custom'); openAlert('SALランク（A／B／C）を選んでください。'); return; }
+      if (salRank === 'A' && !salRankAReason) { mzRank.classList.add('is-invalid-custom'); openAlert('ランクAの理由を入力してください。'); return; }
+    }
+
+    // 2026-11-13：追客予定日・待機メモ（日程調整中で「先方都合で延ばす」にチェックしたときだけ）
+    let salResumeDate = '';
+    let salWaitMemo = '';
+    const resumePanel = card.querySelector('.my-resume-panel');
+    const resumeCheck = resumePanel ? resumePanel.querySelector('.my-resume-check') : null;
+    if (nextStatus === 'AE商談の日程調整中' && resumeCheck && resumeCheck.checked) {
+      const dateInput = resumePanel.querySelector('.my-resume-date');
+      const memoInput = resumePanel.querySelector('.my-wait-memo');
+      salResumeDate = dateInput ? dateInput.value : '';
+      salWaitMemo = memoInput ? memoInput.value.trim() : '';
+      const lim = myResumeLimits_();
+      const saved = dateInput ? (dateInput.dataset.saved || '') : '';
+      if (!salResumeDate) { dateInput.classList.add('is-invalid-custom'); openAlert('追客予定日を選んでください。'); return; }
+      if (salResumeDate < lim.min && salResumeDate !== saved) { dateInput.classList.add('is-invalid-custom'); openAlert('追客予定日は今日以降にしてください。'); return; }
+      if (salResumeDate > lim.max) { dateInput.classList.add('is-invalid-custom'); openAlert('追客予定日は半年先までにしてください（それより先なら、いったん「終了」に）。'); return; }
+      if (!salWaitMemo) { memoInput.classList.add('is-invalid-custom'); openAlert('待機メモ（先方の事情など）を入力してください。'); return; }
+    }
+
+    const originalLabel = button.innerHTML;   // 失敗したとき、ボタンの文字を元に戻す（インバウンドのボタンは文字が違うため）
+    card.querySelectorAll('button,select,textarea,input').forEach(item => item.disabled = true);
+    button.innerHTML = '<i class="fa-solid fa-spinner fa-spin"></i> 更新中...';
+
+
+    if(!isAppsScriptRuntime()){
+      const target=pendingSalCases.find(item=>item.activityId===activityId);
+      if(target){
+        target.status=nextStatus;
+        target.updatedAtText='ただいま';
+        target.salLostReason = lostReason;
+        target.salLostReasonDetail = lostReasonDetail;
+        target.salRank = salRank;
+        target.salRankAReason = salRankAReason;
+        target.salResumeDate = salResumeDate;
+        target.salWaitMemo = salWaitMemo;
+        target.salState = salResumeDate ? (salResumeDate > myResumeLimits_().min ? 'waiting' : 'due') : '';
+      }
+      renderPendingSalCases(pendingSalCases);
+      updatePendingSalBadge(pendingSalCases.filter(item=>item.status==='AE商談の日程調整中').length);
+      showCopyToast('SAL進捗を更新しました');
+      return;
+    }
+    
+    google.script.run.withSuccessHandler(data=>{renderMyReports(data);setMyReportSection('sal');showCopyToast('SAL進捗を更新しました');})
+      .withFailureHandler(error=>{card.querySelectorAll('button,select,textarea,input').forEach(item=>item.disabled=false);button.innerHTML=originalLabel;openAlert('更新できませんでした。<br>'+escapeHtml(errorMessage(error)));})
+      .updateSalProgress(activityId, nextStatus, lostReason, lostReasonDetail, salRank, salRankAReason, salResumeDate, salWaitMemo);
+  }
+
+// ==========================================================================
+// ■SECTION 7. SAL着地見込み・アクションプラン
+//   目標SAL・現状・転換率から必要な帯同数を試算（saveSalSimulatorConfig で保存）。アクションプランの「最新化」ボタン。
+// ==========================================================================
+
+function refreshActionPlan() {
+    const button = document.getElementById('actionPlanRefreshBtn');
+    const content = document.getElementById('actionPlanContent');
+    button.disabled = true;
+    button.innerHTML = '<i class="fa-solid fa-spinner fa-spin"></i> 更新中';
+    if (!isAppsScriptRuntime()) {
+      button.disabled = false;
+      button.innerHTML = '<i class="fa-solid fa-rotate"></i> 最新化';
+      showCopyToast('プレビューでは更新されません');
+      return;
+    }
+    google.script.run
+      .withSuccessHandler(plan => {
+        myActionPlan = plan || {};
+        renderActionPlan(myActionPlan);
+        button.disabled = false;
+        button.innerHTML = '<i class="fa-solid fa-rotate"></i> 最新化';
+        showCopyToast('アクションプランを最新化しました');
+      })
+      .withFailureHandler(error => {
+        content.innerHTML = `<div class="text-danger"><i class="fa-solid fa-triangle-exclamation"></i> ${escapeHtml(errorMessage(error))}</div>`;
+        button.disabled = false;
+        button.innerHTML = '<i class="fa-solid fa-rotate"></i> 再試行';
+      })
+      .getMyActionPlan(true);
+  }
+
+function updateSalSimulator() {
+    // 1. 各項目の数値取得
+    const target = Number(document.getElementById('simTarget').value) || 0; // ① 目標
+    const current = Number(document.getElementById('simCurrent').value) || 0; // ② 現状実績
+    const currentRate = myReportSummary.salRate || 0; // ③ アプリ上の転換率
+    
+    // 2. 画面表示の事前計算
+    const remainingSal = Math.max(0, target - current);
+    const conversionRateDec = currentRate / 100;
+    const requiredTaido = conversionRateDec > 0 ? Math.ceil(remainingSal / conversionRateDec) : 0;
+
+
+    // 3. 画面（テキスト）への表示反映
+    document.getElementById('simRateDisplay').textContent = currentRate + '%';
+    document.getElementById('simRemainingSal').textContent = remainingSal + '件';
+    document.getElementById('simRequiredTaido').textContent = requiredTaido + '件';
+
+
+    // 4. アラート・判定処理（重複排除 ＆ 色分け機能）
+    const alertBox = document.getElementById('simAlertBox');
+    const shortfallText = document.getElementById('simShortfallText');
+    
+    if (target > 0) {
+      if (current >= target) {
+        // 【緑】達成している場合
+        alertBox.className = 'mt-2 p-2 rounded-3 text-center bg-success-subtle border border-success-subtle';
+        shortfallText.className = 'fw-bold text-success mb-0';
+        shortfallText.innerHTML = '<i class="fa-solid fa-circle-check me-1"></i> 目標をクリアしています！';
+        
+      } else if (requiredTaido <= 10) {
+        // 【黄】必要帯同数があと少し（10件以下）の場合
+        alertBox.className = 'mt-2 p-2 rounded-3 text-center bg-warning-subtle border border-warning-subtle';
+        shortfallText.className = 'fw-bold text-dark mb-0';
+        shortfallText.innerHTML = '<i class="fa-solid fa-fire me-1" style="color:#d97706;"></i> あと一息！この調子で帯同を進めましょう';
+        
+      } else {
+        // 【赤】必要帯同数が多い（11件以上）の場合
+        alertBox.className = 'mt-2 p-2 rounded-3 text-center bg-danger-subtle border border-danger-subtle';
+        shortfallText.className = 'fw-bold text-danger mb-0';
+        shortfallText.innerHTML = '<i class="fa-solid fa-person-walking me-1"></i> あと <b>' + requiredTaido + '件</b> の帯同が必要です';
+      }
+    } else {
+      // 未入力時
+      alertBox.className = 'mt-2 p-2 rounded-3 text-center bg-light border';
+      shortfallText.className = 'fw-bold text-secondary mb-0';
+      shortfallText.textContent = '目標を入力してください';
+    }
+
+
+    // 入力した数値をスマホのブラウザに保存（次回開いたときの復元用）
+    localStorage.setItem('salSimTarget_v3', target);
+    localStorage.setItem('salSimCurrent_v3', current);
+
+
+    // タイピング終了から0.8秒後にGASの保存処理を走らせる
+    if (window.__salSimSaveTimer) clearTimeout(window.__salSimSaveTimer);
+    window.__salSimSaveTimer = setTimeout(() => {
+      if (isAppsScriptRuntime()) {
+        const weekKey = typeof selectedReportWeekKey !== 'undefined' ? selectedReportWeekKey : '';
+        google.script.run
+          .withFailureHandler(error => console.error("シミュレーター保存エラー:", error))
+          .saveSalSimulatorConfig(target, current, currentRate, weekKey);
+      }
+    }, 800);
+  }
+
+function initSalSimulator() {
+    // 過去に入力した数値があれば復元する
+    if (localStorage.getItem('salSimTarget_v3')) document.getElementById('simTarget').value = localStorage.getItem('salSimTarget_v3');
+    if (localStorage.getItem('salSimCurrent_v3')) document.getElementById('simCurrent').value = localStorage.getItem('salSimCurrent_v3');
+    updateSalSimulator();
+  }
+
+// ==========================================================================
+// ■SECTION 8. 起動・イベント登録
+//   ページ読み込み時の起動処理。
+// ==========================================================================
+
+window.onload = () => {
+    markAppStage(isAppsScriptRuntime() ? 'booted' : 'data');
+    renderSfImportScheduleFaq();
+    setAppView('history');
+    setupMyReportSections();
+    // ?section=sal（入力画面の停滞アラートから）ならSAL進捗の修正タブを最初に開く
+    setMyReportSection(INITIAL.section || myReportSection);
+    loadMyReports(false);
+  };
